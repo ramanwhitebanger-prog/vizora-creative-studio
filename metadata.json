@@ -1,0 +1,6 @@
+{
+  "name": "Vizora Creative Studio",
+  "description": "All-in-one AI-powered creative SaaS platform for video editing, photo editing, audio editing, and generative AI tools.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
