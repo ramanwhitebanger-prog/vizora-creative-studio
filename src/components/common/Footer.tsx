@@ -195,10 +195,11 @@ export const Footer: React.FC<FooterProps> = ({ onNavigate }) => {
               </li>
               <li>
                 <button
-                  onClick={() => onNavigate('admin')}
-                  className="hover:text-purple-400 text-purple-400 font-semibold transition-colors"
+                  onClick={() => onNavigate('admin-login')}
+                  className="hover:text-purple-300 text-purple-400 font-semibold transition-colors inline-flex items-center gap-1.5"
                 >
-                  Admin Portal
+                  <Lock className="w-3.5 h-3.5" />
+                  Admin Login
                 </button>
               </li>
             </ul>

@@ -46,7 +46,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
   const supabaseEnabled = isSupabaseConfigured();
 
-  const completeSignIn = (userEmail: string, userName?: string, userId?: string, avatarUrl?: string, emailVerified = true) => {
+  const completeLocalSignIn = (
+    userEmail: string,
+    userName?: string,
+    userId?: string,
+    avatarUrl?: string,
+    emailVerified = true
+  ) => {
     const loggedIn = store.login(userEmail, {
       id: userId,
       name: userName || userEmail.split('@')[0],
@@ -65,6 +71,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loading) return;
     setMessage(null);
     setNeedsVerificationEmail(null);
     const client = getSupabaseClient();
@@ -150,13 +157,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           return;
         }
         if (data.user) {
-          completeSignIn(
-            data.user.email || email.trim(),
-            name.trim() || data.user.user_metadata?.full_name,
-            data.user.id,
-            data.user.user_metadata?.avatar_url,
-            Boolean(data.user.email_confirmed_at)
-          );
+          const hydrated = await store.hydrateFromSupabase(data.user);
+          setMessage({
+            type: 'success',
+            text: `Welcome to Vizora Creative Studio, ${hydrated.name}! Redirecting to your dashboard...`,
+          });
+          setTimeout(() => {
+            onClose();
+            onSuccessRedirect?.();
+          }, 650);
         }
         return;
       } else {
@@ -164,8 +173,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           email: email.trim(),
           password,
         });
-        setLoading(false);
         if (error) {
+          setLoading(false);
           if (error.message.toLowerCase().includes('email not confirmed')) {
             setNeedsVerificationEmail(email.trim());
           }
@@ -173,20 +182,25 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           return;
         }
         if (data.user) {
-          completeSignIn(
-            data.user.email || email.trim(),
-            data.user.user_metadata?.full_name || data.user.user_metadata?.name,
-            data.user.id,
-            data.user.user_metadata?.avatar_url,
-            Boolean(data.user.email_confirmed_at)
-          );
+          const hydrated = await store.hydrateFromSupabase(data.user);
+          setLoading(false);
+          setMessage({
+            type: 'success',
+            text: `Welcome back, ${hydrated.name}! Redirecting to your dashboard...`,
+          });
+          setTimeout(() => {
+            onClose();
+            onSuccessRedirect?.();
+          }, 650);
+        } else {
+          setLoading(false);
         }
         return;
       }
     }
 
     // Local Workspace Session Fallback (when Supabase is not connected yet)
-    completeSignIn(email.trim(), name.trim() || undefined);
+    completeLocalSignIn(email.trim(), name.trim() || undefined);
   };
 
   const handleGoogleLogin = async () => {
@@ -440,13 +454,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             </button>
           </form>
 
-          {/* Quick Customer Sandbox Sign-in (Customer role only) */}
-          {(mode === 'login' || mode === 'signup') && (
+          {/* Quick Customer Sandbox Sign-in (when Supabase is not yet connected) */}
+          {!supabaseEnabled && (mode === 'login' || mode === 'signup') && (
             <div className="mt-4 pt-3.5 border-t border-slate-100">
               <button
                 type="button"
                 onClick={() =>
-                  completeSignIn('ramanwhitebanger@gmail.com', 'Raman Creator', 'usr_c71289')
+                  completeLocalSignIn('ramanwhitebanger@gmail.com', 'Raman Creator', 'usr_c71289')
                 }
                 className="w-full py-2 px-3 text-xs rounded-xl bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-100 font-semibold flex items-center justify-center gap-1.5"
               >

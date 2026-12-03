@@ -14,67 +14,97 @@ import {
 } from 'lucide-react';
 import { BUSINESS_SUPPORT } from '../../lib/constants';
 import { useVizoraStore } from '../../lib/store';
-import { SupportTicket } from '../../types';
+import { EnquiryRecord } from '../../types';
 import { safeFetchJson } from '../../lib/http';
+import { getSupabaseAccessToken, isSupabaseConfigured } from '../../lib/supabaseClient';
+import { isUuid, submitEnquiryToSupabase } from '../../lib/supabaseData';
 
 export const ContactSupport: React.FC = () => {
   const { user, store } = useVizoraStore();
   const [name, setName] = useState(user.id !== 'usr_guest' ? user.name : '');
   const [email, setEmail] = useState(user.id !== 'usr_guest' ? user.email : '');
+  const [phone, setPhone] = useState(user.id !== 'usr_guest' ? user.phone || '' : '');
+  const [service, setService] = useState('Video & Design Studios');
   const [subject, setSubject] = useState('Payment Support');
   const [message, setMessage] = useState('');
-  const [submitted, setSubmitted] = useState(false);
+  const [submittedCode, setSubmittedCode] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [faqOpenIndex, setFaqOpenIndex] = useState<number | null>(0);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim() || !email.trim() || !message.trim()) return;
+    if (submitting) return;
+    setErrorMsg(null);
+
+    if (name.trim().length < 2) {
+      setErrorMsg('Please enter your full name (minimum 2 characters).');
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+      setErrorMsg('Please enter a valid email address.');
+      return;
+    }
+    if (phone.trim() && phone.trim().length < 6) {
+      setErrorMsg('Please enter a valid phone / WhatsApp number.');
+      return;
+    }
+    if (message.trim().length < 5) {
+      setErrorMsg('Please provide more details in your message (minimum 5 characters).');
+      return;
+    }
+
     setSubmitting(true);
     try {
-      const { data } = await safeFetchJson('/api/support/tickets', {
+      const accessToken = await getSupabaseAccessToken();
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (accessToken) {
+        headers.Authorization = `Bearer ${accessToken}`;
+      }
+
+      const { ok, data, error } = await safeFetchJson('/api/enquiries', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
-          userId: user.id,
-          customerName: name.trim(),
-          customerEmail: email.trim(),
+          userId: user.id !== 'usr_guest' ? user.id : undefined,
+          name: name.trim(),
+          email: email.trim(),
+          phone: phone.trim(),
+          service,
           subject,
           message: message.trim(),
         }),
       });
-      const ticket: SupportTicket = data?.ticket || {
-        id: `tkt_${Date.now().toString().slice(-6)}`,
-        userId: user.id,
-        customerName: name.trim(),
-        customerEmail: email.trim(),
-        subject,
-        message: message.trim(),
-        status: 'open',
-        priority: 'normal',
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      };
-      store.addSupportTicket(ticket);
-      setSubmitted(true);
-      setTimeout(() => {
-        setMessage('');
-        setSubmitted(false);
-      }, 4500);
-    } catch {
-      store.addSupportTicket({
-        id: `tkt_${Date.now().toString().slice(-6)}`,
-        userId: user.id,
-        customerName: name.trim(),
-        customerEmail: email.trim(),
-        subject,
-        message: message.trim(),
-        status: 'open',
-        priority: 'normal',
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      });
-      setSubmitted(true);
+
+      if (!ok || !data?.success || !data?.enquiry) {
+        setErrorMsg(data?.error || error || 'Failed to send enquiry. Please try again.');
+        return;
+      }
+
+      let savedEnquiry: EnquiryRecord = data.enquiry;
+
+      // If server did not write directly via service role key, persist via Supabase client RLS
+      if (!isUuid(savedEnquiry.id) && isSupabaseConfigured()) {
+        const supaRes = await submitEnquiryToSupabase({
+          enquiryCode: savedEnquiry.enquiryCode,
+          userId: user.id,
+          name: name.trim(),
+          email: email.trim(),
+          phone: phone.trim(),
+          service,
+          subject,
+          message: message.trim(),
+        });
+        if (supaRes.enquiry) {
+          savedEnquiry = supaRes.enquiry;
+        }
+      }
+
+      store.addEnquiry(savedEnquiry);
+      setSubmittedCode(savedEnquiry.enquiryCode);
+      setMessage('');
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Network error while submitting your enquiry. Please try again.');
     } finally {
       setSubmitting(false);
     }
@@ -196,17 +226,33 @@ export const ContactSupport: React.FC = () => {
               Our engineering & billing specialists will review your ticket promptly.
             </p>
 
-            {submitted ? (
-              <div className="p-6 rounded-2xl bg-emerald-50 border border-emerald-200 text-center space-y-2">
+            {submittedCode ? (
+              <div className="p-6 rounded-2xl bg-emerald-50 border border-emerald-200 text-center space-y-2.5">
                 <Check className="w-10 h-10 text-emerald-600 mx-auto" />
-                <h4 className="text-base font-bold text-emerald-900">Message Received!</h4>
-                <p className="text-xs text-emerald-700">
-                  Thank you for contacting Vizora Creative Studio. A support representative will
-                  reach out to your email shortly.
+                <h4 className="text-base font-bold text-emerald-900">Enquiry Received!</h4>
+                <p className="text-xs font-mono font-bold text-emerald-800 bg-white inline-block px-3 py-1 rounded-lg border border-emerald-200">
+                  Reference ID: {submittedCode}
                 </p>
+                <p className="text-xs text-emerald-700">
+                  Thank you for contacting Vizora Creative Studio. Our team has saved your enquiry and will respond shortly.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setSubmittedCode(null)}
+                  className="mt-2 px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
+                >
+                  Send Another Enquiry
+                </button>
               </div>
             ) : (
               <form onSubmit={handleSubmit} className="space-y-4">
+                {errorMsg && (
+                  <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{errorMsg}</span>
+                  </div>
+                )}
+
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
                     <label className="block text-xs font-bold text-slate-700 mb-1">
@@ -234,6 +280,39 @@ export const ContactSupport: React.FC = () => {
                       placeholder="e.g. alex@example.com"
                       className="w-full px-3.5 py-2.5 text-xs sm:text-sm rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500"
                     />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      Phone / WhatsApp Number
+                    </label>
+                    <input
+                      type="tel"
+                      value={phone}
+                      onChange={(e) => setPhone(e.target.value)}
+                      placeholder="e.g. +91 9876543210"
+                      className="w-full px-3.5 py-2.5 text-xs sm:text-sm rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      Service Interested In
+                    </label>
+                    <select
+                      value={service}
+                      onChange={(e) => setService(e.target.value)}
+                      className="w-full px-3.5 py-2.5 text-xs sm:text-sm rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500 bg-white"
+                    >
+                      <option value="Video & Design Studios">Video & Design Studios</option>
+                      <option value="AI Voice & Audio Studio">AI Voice & Audio Studio</option>
+                      <option value="AI Image & Photo Editor">AI Image & Photo Editor</option>
+                      <option value="Subscription & Billing">Subscription & Billing</option>
+                      <option value="Custom Creative Order">Custom Creative Order</option>
+                      <option value="Enterprise / Team Plan">Enterprise / Team Plan</option>
+                    </select>
                   </div>
                 </div>
 
@@ -271,10 +350,11 @@ export const ContactSupport: React.FC = () => {
 
                 <button
                   type="submit"
-                  className="w-full py-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs sm:text-sm shadow-md shadow-blue-500/20 flex items-center justify-center gap-2 transition-all"
+                  disabled={submitting}
+                  className="w-full py-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs sm:text-sm shadow-md shadow-blue-500/20 flex items-center justify-center gap-2 transition-all disabled:opacity-50"
                 >
                   <Send className="w-4 h-4" />
-                  Submit Ticket
+                  {submitting ? 'Sending Enquiry...' : 'Submit Enquiry'}
                 </button>
               </form>
             )}

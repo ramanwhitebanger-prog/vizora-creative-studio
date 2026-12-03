@@ -15,6 +15,7 @@ import { AIToolsStudio } from './components/ai/AIToolsStudio';
 import { PricingPage } from './components/pricing/PricingPage';
 import { CustomerDashboard } from './components/dashboard/CustomerDashboard';
 import { AdminPanel } from './components/admin/AdminPanel';
+import { AdminLoginPage } from './components/admin/AdminLoginPage';
 import { AboutPage } from './components/about/AboutPage';
 import { ContactSupport } from './components/support/ContactSupport';
 import { PaymentModal } from './components/payment/PaymentModal';
@@ -33,9 +34,20 @@ import {
   SubscriptionPlan,
   VideoProject,
 } from './types';
-import { useVizoraStore } from './lib/store';
+import { getAdminAuthToken, setAdminAuthToken, useVizoraStore } from './lib/store';
 import { getSupabaseClient } from './lib/supabaseClient';
 import { safeFetchJson } from './lib/http';
+
+function resolveTabFromPathname(pathname: string): string {
+  const clean = pathname.toLowerCase();
+  if (clean.startsWith('/admin/dashboard')) {
+    return getAdminAuthToken() ? 'admin' : 'admin-login';
+  }
+  if (clean === '/admin/login' || clean === '/admin' || clean === '/admin/') {
+    return getAdminAuthToken() ? 'admin' : 'admin-login';
+  }
+  return 'home';
+}
 
 export default function App() {
   const { user, adminSettings, store } = useVizoraStore();
@@ -48,7 +60,9 @@ export default function App() {
     aiAssistant: true,
   };
 
-  const [currentTab, setCurrentTab] = useState<string>('home');
+  const [currentTab, setCurrentTab] = useState<string>(() =>
+    resolveTabFromPathname(window.location.pathname)
+  );
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authInitialMode, setAuthInitialMode] = useState<'login' | 'signup' | 'forgot' | 'reset'>('login');
   const [selectedPlanForPayment, setSelectedPlanForPayment] = useState<SubscriptionPlan | null>(null);
@@ -73,11 +87,31 @@ export default function App() {
     });
   }, [store]);
 
-  // Listen to Supabase Auth state changes (including OAuth callback & PASSWORD_RECOVERY)
+  // Listen to Supabase Auth state changes (including initial session, OAuth callback & PASSWORD_RECOVERY)
   useEffect(() => {
     const syncSupabaseListener = () => {
       const client = getSupabaseClient();
       if (!client) return undefined;
+
+      client.auth.getSession().then(async ({ data }) => {
+        if (data.session?.user) {
+          await store.hydrateFromSupabase(data.session.user);
+          if (
+            window.location.pathname.toLowerCase().startsWith('/admin') &&
+            !getAdminAuthToken()
+          ) {
+            const { ok, data: ex } = await safeFetchJson('/api/admin/auth/supabase-exchange', {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${data.session.access_token}` },
+            });
+            if (ok && ex?.success && ex?.token) {
+              setAdminAuthToken(ex.token);
+              window.history.replaceState({}, '', '/admin/dashboard');
+              setCurrentTab('admin');
+            }
+          }
+        }
+      });
 
       const { data: sub } = client.auth.onAuthStateChange((event, session) => {
         if (event === 'PASSWORD_RECOVERY') {
@@ -85,18 +119,17 @@ export default function App() {
           setAuthModalOpen(true);
           return;
         }
-        if ((event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') && session?.user?.email) {
-          store.login(session.user.email, {
-            id: session.user.id,
-            name:
-              (session.user.user_metadata?.full_name as string) ||
-              session.user.email.split('@')[0],
-            avatarUrl: session.user.user_metadata?.avatar_url as string | undefined,
-            emailVerified: Boolean(session.user.email_confirmed_at),
-          });
+        if (
+          (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') &&
+          session?.user
+        ) {
+          void store.hydrateFromSupabase(session.user);
           if (event === 'SIGNED_IN') {
             setCurrentTab((prev) => (prev === 'home' ? 'dashboard' : prev));
           }
+        } else if (event === 'SIGNED_OUT') {
+          setAdminAuthToken(null);
+          void store.logout();
         }
       });
 
@@ -115,6 +148,64 @@ export default function App() {
       window.removeEventListener('vizora_supabase_config_change', handleConfigChange);
     };
   }, [store]);
+
+  const navigateTo = React.useCallback((tab: string) => {
+    if (tab === 'admin' || tab === 'admin-dashboard') {
+      if (!getAdminAuthToken()) {
+        if (window.location.pathname !== '/admin/login') {
+          window.history.pushState({}, '', '/admin/login');
+        }
+        setCurrentTab('admin-login');
+        return;
+      }
+      if (window.location.pathname !== '/admin/dashboard') {
+        window.history.pushState({}, '', '/admin/dashboard');
+      }
+      setCurrentTab('admin');
+      return;
+    }
+
+    if (tab === 'admin-login') {
+      if (getAdminAuthToken()) {
+        window.history.replaceState({}, '', '/admin/dashboard');
+        setCurrentTab('admin');
+        return;
+      }
+      if (window.location.pathname !== '/admin/login') {
+        window.history.pushState({}, '', '/admin/login');
+      }
+      setCurrentTab('admin-login');
+      return;
+    }
+
+    if (window.location.pathname.toLowerCase().startsWith('/admin')) {
+      window.history.pushState({}, '', '/');
+    }
+    setCurrentTab(tab);
+  }, []);
+
+  // Enforce route guard if URL is /admin/dashboard without an active admin token, and handle back/forward
+  useEffect(() => {
+    const syncFromPath = () => {
+      const nextTab = resolveTabFromPathname(window.location.pathname);
+      if (
+        window.location.pathname.toLowerCase().startsWith('/admin/dashboard') &&
+        !getAdminAuthToken()
+      ) {
+        window.history.replaceState({}, '', '/admin/login');
+      }
+      setCurrentTab(nextTab);
+    };
+    if (
+      window.location.pathname.toLowerCase().startsWith('/admin/dashboard') &&
+      !getAdminAuthToken()
+    ) {
+      window.history.replaceState({}, '', '/admin/login');
+      setCurrentTab('admin-login');
+    }
+    window.addEventListener('popstate', syncFromPath);
+    return () => window.removeEventListener('popstate', syncFromPath);
+  }, []);
 
   const handleOpenAuth = (mode: 'login' | 'signup' = 'login') => {
     setAuthInitialMode(mode);
@@ -162,7 +253,7 @@ export default function App() {
       <Navbar
         currentTab={currentTab}
         onNavigate={(tab) => {
-          setCurrentTab(tab);
+          navigateTo(tab);
           window.scrollTo({ top: 0, behavior: 'smooth' });
         }}
         onOpenAuth={handleOpenAuth}
@@ -279,23 +370,87 @@ export default function App() {
         )}
 
         {currentTab === 'dashboard' && (
-          <CustomerDashboard
-            onOpenEditor={handleOpenEditor}
-            onOpenPricing={() => setCurrentTab('pricing')}
-            onOpenRecharge={() => setRechargeModalOpen(true)}
-            onNavigate={(tab) => setCurrentTab(tab)}
-            onLogout={() => setCurrentTab('home')}
+          user.id === 'usr_guest' ? (
+            <div className="bg-slate-50 min-h-[70vh] flex items-center justify-center p-6">
+              <div className="max-w-md w-full bg-white rounded-3xl border border-slate-200 p-8 text-center space-y-4 shadow-sm">
+                <h2 className="text-xl font-black text-slate-900 font-['Space_Grotesk']">
+                  Sign In to Access Your Studio Dashboard
+                </h2>
+                <p className="text-xs text-slate-500 leading-relaxed">
+                  Your projects, AI credits wallet, media files, and order history are private to your account.
+                </p>
+                <div className="flex flex-col sm:flex-row gap-2.5 pt-2">
+                  <button
+                    onClick={() => handleOpenAuth('login')}
+                    className="flex-1 py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold"
+                  >
+                    Sign In
+                  </button>
+                  <button
+                    onClick={() => handleOpenAuth('signup')}
+                    className="flex-1 py-2.5 px-4 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-800 text-xs font-bold"
+                  >
+                    Create Free Account
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <CustomerDashboard
+              onOpenEditor={handleOpenEditor}
+              onOpenPricing={() => setCurrentTab('pricing')}
+              onOpenRecharge={() => setRechargeModalOpen(true)}
+              onNavigate={(tab) => setCurrentTab(tab)}
+              onLogout={() => setCurrentTab('home')}
+            />
+          )
+        )}
+
+        {currentTab === 'admin-login' && (
+          <AdminLoginPage
+            onLoginSuccess={() => {
+              window.history.pushState({}, '', '/admin/dashboard');
+              setCurrentTab('admin');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+            onBackHome={() => {
+              navigateTo('home');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
           />
         )}
 
         {currentTab === 'admin' && (
-          <AdminPanel onNavigate={(tab) => setCurrentTab(tab)} />
+          getAdminAuthToken() ? (
+            <AdminPanel
+              onNavigate={(tab) => {
+                navigateTo(tab);
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              onRequireLogin={() => {
+                window.history.replaceState({}, '', '/admin/login');
+                setCurrentTab('admin-login');
+              }}
+            />
+          ) : (
+            <AdminLoginPage
+              onLoginSuccess={() => {
+                window.history.pushState({}, '', '/admin/dashboard');
+                setCurrentTab('admin');
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              onBackHome={() => {
+                navigateTo('home');
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+            />
+          )
         )}
 
         {currentTab === 'about' && (
           <AboutPage
             onNavigate={(tab) => {
-              setCurrentTab(tab);
+              navigateTo(tab);
               window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
           />
@@ -306,7 +461,7 @@ export default function App() {
 
       <Footer
         onNavigate={(tab) => {
-          setCurrentTab(tab);
+          navigateTo(tab);
           window.scrollTo({ top: 0, behavior: 'smooth' });
         }}
       />

@@ -54,7 +54,7 @@ export interface PaymentTransaction {
   receiptId: string;
   userId: string;
   userEmail: string;
-  planId: PlanId;
+  planId: PlanId | string;
   planName: string;
   amountINR: number;
   paymentMethod: 'razorpay' | 'upi';
@@ -63,6 +63,57 @@ export interface PaymentTransaction {
   timestamp: string;
   merchantUpiId?: string;
   notes?: string;
+}
+
+export type OrderStatus = 'pending' | 'processing' | 'completed' | 'cancelled' | 'refunded';
+
+export interface OrderRecord {
+  id: string;
+  orderNumber: string;
+  userId: string;
+  customerName: string;
+  customerEmail: string;
+  serviceName: string;
+  planId?: string;
+  amountINR: number;
+  paymentMethod: 'razorpay' | 'upi' | 'wallet' | 'manual';
+  status: OrderStatus;
+  transactionRef?: string;
+  notes?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type EnquiryStatus = 'new' | 'in_review' | 'replied' | 'resolved' | 'closed';
+
+export interface EnquiryRecord {
+  id: string;
+  enquiryCode: string;
+  userId?: string;
+  name: string;
+  email: string;
+  phone: string;
+  service: string;
+  subject: string;
+  message: string;
+  status: EnquiryStatus;
+  adminNotes?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MediaFileRecord {
+  id: string;
+  userId: string;
+  projectId?: string;
+  fileName: string;
+  fileType: 'upload' | 'project' | 'image' | 'video' | 'export' | 'audio' | 'avatar';
+  mimeType: string;
+  fileSizeBytes: number;
+  storageBucket: string;
+  storagePath: string;
+  publicUrl: string;
+  createdAt: string;
 }
 
 export type ProjectType = 'video' | 'photo' | 'audio' | 'ai' | 'content' | 'design';
@@ -359,6 +410,7 @@ export interface SharedMediaItem {
   fileFormat: string;
   url: string;
   thumbnailUrl?: string;
+  storagePath?: string;
   sizeMB: number;
   width?: number;
   height?: number;

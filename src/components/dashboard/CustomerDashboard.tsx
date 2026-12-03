@@ -38,9 +38,11 @@ import {
   Bot,
   Copy,
   Layers,
+  Package,
 } from 'lucide-react';
 import {
   GenerationHistoryItem,
+  MediaFileRecord,
   PaymentTransaction,
   Project,
   ProjectType,
@@ -50,10 +52,16 @@ import {
 import { BUSINESS_SUPPORT, VIZORA_LOGO_URL } from '../../lib/constants';
 import { useVizoraStore } from '../../lib/store';
 import {
+  getStorageDownloadUrl,
   getSupabaseClient,
   isSupabaseConfigured,
   uploadMediaToSupabaseStorage,
 } from '../../lib/supabaseClient';
+import {
+  isUuid,
+  updateSupabaseProfile,
+  uploadAndRegisterMediaFile,
+} from '../../lib/supabaseData';
 import { safeFetchJson } from '../../lib/http';
 import { AIToolsStudio } from '../ai/AIToolsStudio';
 import { SharedMediaLibrary } from '../media/SharedMediaLibrary';
@@ -65,6 +73,7 @@ type SidebarSection =
   | 'audio-studio'
   | 'content-studio'
   | 'projects'
+  | 'orders'
   | 'media-library'
   | 'downloads'
   | 'history'
@@ -126,7 +135,14 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [avatarUploading, setAvatarUploading] = useState(false);
+  const [cloudUploading, setCloudUploading] = useState(false);
   const [confirmWipeAccount, setConfirmWipeAccount] = useState(false);
+
+  // Sync edit fields when user profile hydrates
+  React.useEffect(() => {
+    setEditName(user.name);
+    setEditPhone(user.phone || '');
+  }, [user.id, user.name, user.phone]);
 
   // Support ticket form
   const [ticketSubject, setTicketSubject] = useState('AI Studio & Credits');
@@ -147,6 +163,8 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
 
   // Store collections
   const allProjects = store.getProjects();
+  const orders = store.getOrders();
+  const cloudMediaFiles = store.getMediaFiles();
   const exportedFiles = store.getExports();
   const generationHistory = store.getGenerationHistory();
   const creditTransactions = store.getCreditTransactions();
@@ -154,6 +172,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
   const templates = store.getTemplates();
   const notifications = store.getNotifications();
   const supportTickets = store.getSupportTickets();
+  const enquiries = store.getEnquiries();
 
   // Stats
   const totalVideosCreated = useMemo(
@@ -245,8 +264,9 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
     { id: 'audio-studio', label: 'AI Audio Studio', icon: Mic },
     { id: 'content-studio', label: 'AI Content Studio', icon: FileText },
     { id: 'projects', label: 'My Projects', icon: FolderOpen, badge: allProjects.length },
+    { id: 'orders', label: 'My Orders', icon: Package, badge: orders.length },
     { id: 'media-library', label: 'Media Library', icon: Layers },
-    { id: 'downloads', label: 'My Downloads', icon: Download, badge: exportedFiles.length },
+    { id: 'downloads', label: 'My Downloads & Files', icon: Download, badge: exportedFiles.length + cloudMediaFiles.length },
     { id: 'history', label: 'Generation History', icon: History, badge: generationHistory.length },
     { id: 'templates', label: 'Saved Templates', icon: Bookmark },
     { id: 'wallet', label: 'Credit Wallet', icon: Coins, badge: user.aiCreditsBalance },
@@ -385,11 +405,19 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
     setAvatarUploading(true);
     try {
       let finalUrl = '';
-      if (isSupabaseConfigured()) {
+      if (isSupabaseConfigured() && isUuid(user.id)) {
         const uploaded = await uploadMediaToSupabaseStorage(user.id, file, file.name, 'avatars');
-        if (uploaded?.url) finalUrl = uploaded.url;
-      }
-      if (!finalUrl) {
+        if (!uploaded?.url) {
+          showToast('Failed to upload avatar to Supabase Storage bucket (vizora-media).', 'error');
+          return;
+        }
+        finalUrl = uploaded.url;
+        const profRes = await updateSupabaseProfile(user.id, { avatarUrl: finalUrl });
+        if (!profRes.ok) {
+          showToast(profRes.error || 'Avatar uploaded but profile record update failed.', 'error');
+          return;
+        }
+      } else {
         finalUrl = await new Promise<string>((resolve) => {
           const reader = new FileReader();
           reader.onload = () => resolve(String(reader.result || ''));
@@ -397,28 +425,93 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
         });
       }
       store.setUser({ ...user, avatarUrl: finalUrl });
-      const client = getSupabaseClient();
-      if (client) {
-        await client.auth.updateUser({ data: { avatar_url: finalUrl } }).catch(() => {});
-      }
       showToast('Profile photo updated.');
     } catch (err: any) {
       showToast(err?.message || 'Could not update profile photo.', 'error');
     } finally {
       setAvatarUploading(false);
+      e.target.value = '';
     }
   };
 
   const handleUpdateProfile = async (e: React.FormEvent) => {
     e.preventDefault();
-    store.setUser({ ...user, name: editName.trim() || user.name, phone: editPhone.trim() });
-    const client = getSupabaseClient();
-    if (client) {
-      await client.auth.updateUser({
-        data: { full_name: editName.trim() || user.name, phone: editPhone.trim() },
-      }).catch(() => {});
+    const nextName = editName.trim() || user.name;
+    const nextPhone = editPhone.trim();
+
+    if (isSupabaseConfigured() && isUuid(user.id)) {
+      const res = await updateSupabaseProfile(user.id, {
+        name: nextName,
+        phone: nextPhone,
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Failed to update profile in Supabase.', 'error');
+        return;
+      }
     }
+
+    store.setUser({ ...user, name: nextName, phone: nextPhone });
     showToast('Profile details saved.');
+  };
+
+  const handleCloudFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || cloudUploading) return;
+    if (!isSupabaseConfigured() || !isUuid(user.id)) {
+      showToast('Sign in with a connected Supabase account to upload files to cloud Storage.', 'error');
+      e.target.value = '';
+      return;
+    }
+
+    setCloudUploading(true);
+    try {
+      const fileType: MediaFileRecord['fileType'] = file.type.startsWith('video/')
+        ? 'video'
+        : file.type.startsWith('audio/')
+        ? 'audio'
+        : file.type.startsWith('image/')
+        ? 'image'
+        : 'upload';
+      const folder =
+        fileType === 'video'
+          ? 'videos'
+          : fileType === 'audio'
+          ? 'audio'
+          : fileType === 'image'
+          ? 'images'
+          : 'uploads';
+
+      const res = await uploadAndRegisterMediaFile({
+        userId: user.id,
+        file,
+        fileName: file.name,
+        folder,
+        fileType,
+      });
+
+      if (res.error || !res.record) {
+        showToast(res.error || 'Upload to Supabase Storage failed.', 'error');
+        return;
+      }
+
+      store.addMediaFile(res.record);
+      showToast(`${file.name} uploaded to Supabase Storage (${folder}/).`);
+    } finally {
+      setCloudUploading(false);
+      e.target.value = '';
+    }
+  };
+
+  const handleDownloadCloudFile = async (mf: MediaFileRecord) => {
+    const url = (await getStorageDownloadUrl(mf.storagePath, mf.storageBucket)) || mf.publicUrl;
+    const a = document.createElement('a');
+    a.href = url;
+    a.target = '_blank';
+    a.rel = 'noreferrer';
+    a.download = mf.fileName;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
   };
 
   const handleChangePassword = async (e: React.FormEvent) => {
@@ -448,10 +541,10 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
 
   const handleSubmitTicket = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!ticketMessage.trim()) return;
+    if (!ticketMessage.trim() || ticketSubmitting) return;
     setTicketSubmitting(true);
     try {
-      const { data } = await safeFetchJson('/api/support/tickets', {
+      const { ok, data, error } = await safeFetchJson('/api/support/tickets', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -463,18 +556,11 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
           message: ticketMessage.trim(),
         }),
       });
-      const ticket: SupportTicket = data?.ticket || {
-        id: `tkt_${Date.now().toString().slice(-6)}`,
-        userId: user.id,
-        customerName: user.name,
-        customerEmail: user.email,
-        subject: ticketSubject,
-        priority: ticketPriority,
-        message: ticketMessage.trim(),
-        status: 'open',
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      };
+      if (!ok || !data?.ticket) {
+        showToast(data?.error || error || 'Failed to submit support ticket.', 'error');
+        return;
+      }
+      const ticket: SupportTicket = data.ticket;
       store.addSupportTicket(ticket);
       setTicketMessage('');
       showToast(`Ticket #${ticket.id} submitted to Vizora Support.`);
@@ -1293,7 +1379,96 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
               </div>
             )}
 
-            {/* ==================== 6B. SHARED MEDIA LIBRARY ==================== */}
+            {/* ==================== 6B. MY ORDERS ==================== */}
+            {section === 'orders' && (
+              <div className="space-y-4">
+                <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h2 className="text-lg font-black text-slate-900 font-['Space_Grotesk']">
+                        My Orders & Subscriptions ({orders.length})
+                      </h2>
+                      <p className="text-xs text-slate-500">
+                        Track status updates, order numbers, and verified billing records across your account.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        onClick={onOpenPricing}
+                        className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold"
+                      >
+                        Explore Plans
+                      </button>
+                      <button
+                        onClick={onOpenRecharge}
+                        className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold"
+                      >
+                        Buy AI Credits
+                      </button>
+                    </div>
+                  </div>
+
+                  {orders.length === 0 ? (
+                    <div className="py-12 text-center space-y-2">
+                      <Package className="w-10 h-10 text-slate-300 mx-auto" />
+                      <p className="text-sm font-bold text-slate-700">No orders placed yet</p>
+                      <p className="text-xs text-slate-400">
+                        Upgrade a subscription plan or purchase AI credit packs to view and track your orders here.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-slate-100 text-xs">
+                      {orders.map((ord) => (
+                        <div
+                          key={ord.id}
+                          className="py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                        >
+                          <div className="space-y-1 min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-mono font-bold text-blue-700 bg-blue-50 px-2 py-0.5 rounded-md border border-blue-100">
+                                {ord.orderNumber}
+                              </span>
+                              <span className="font-bold text-slate-900 text-sm truncate">
+                                {ord.serviceName}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-500 tabular-nums">
+                              Method: {ord.paymentMethod.toUpperCase()}
+                              {ord.transactionRef ? ` • Ref: ${ord.transactionRef}` : ''} •{' '}
+                              {new Date(ord.createdAt).toLocaleString()}
+                            </p>
+                            {ord.notes && (
+                              <p className="text-[11px] text-slate-600">{ord.notes}</p>
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-3 shrink-0">
+                            <span className="font-black text-sm text-slate-900 tabular-nums">
+                              ₹{ord.amountINR}
+                            </span>
+                            <span
+                              className={`text-[10px] font-bold uppercase px-2.5 py-1 rounded-lg border ${
+                                ord.status === 'completed'
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  : ord.status === 'processing'
+                                  ? 'bg-blue-50 text-blue-700 border-blue-200'
+                                  : ord.status === 'cancelled' || ord.status === 'refunded'
+                                  ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                  : 'bg-amber-50 text-amber-700 border-amber-200'
+                              }`}
+                            >
+                              {ord.status}
+                            </span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* ==================== 6C. SHARED MEDIA LIBRARY ==================== */}
             {section === 'media-library' && (
               <SharedMediaLibrary
                 onNavigate={onNavigate}
@@ -1301,7 +1476,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
               />
             )}
 
-            {/* ==================== 6C. MY DOWNLOADS & EXPORTS ==================== */}
+            {/* ==================== 6D. MY DOWNLOADS, EXPORTS & CLOUD STORAGE FILES ==================== */}
             {section === 'downloads' && (
               <div className="space-y-4">
                 <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
@@ -1314,12 +1489,25 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                         All exported PNG, JPG, PDF, MP4, WebM, and WAV files ready for instant download at 0 credits.
                       </p>
                     </div>
-                    <button
-                      onClick={() => setSection('media-library')}
-                      className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold"
-                    >
-                      Open Media Library
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label className="px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold cursor-pointer inline-flex items-center gap-1.5">
+                        <Upload className="w-3.5 h-3.5" />
+                        {cloudUploading ? 'Uploading...' : 'Upload to Cloud Storage'}
+                        <input
+                          type="file"
+                          disabled={cloudUploading}
+                          accept="image/*,video/*,audio/*,.pdf,.svg"
+                          className="hidden"
+                          onChange={handleCloudFileUpload}
+                        />
+                      </label>
+                      <button
+                        onClick={() => setSection('media-library')}
+                        className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold"
+                      >
+                        Open Media Library
+                      </button>
+                    </div>
                   </div>
                   {exportedFiles.length === 0 ? (
                     <p className="text-xs text-slate-400 py-8 text-center">
@@ -1356,6 +1544,58 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                               }}
                               className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600"
                               title="Delete export"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Supabase Storage Cloud Media Files */}
+                <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <h3 className="text-sm font-black text-slate-900 font-['Space_Grotesk']">
+                        Supabase Cloud Files ({cloudMediaFiles.length})
+                      </h3>
+                      <p className="text-xs text-slate-500">
+                        Files stored privately inside your Supabase Storage bucket ({adminSettings.merchantName ? 'vizora-media' : 'vizora-media'}).
+                      </p>
+                    </div>
+                  </div>
+                  {cloudMediaFiles.length === 0 ? (
+                    <p className="text-xs text-slate-400 py-6 text-center">
+                      No cloud files uploaded yet. Use "Upload to Cloud Storage" above or upload in Shared Media Library.
+                    </p>
+                  ) : (
+                    <div className="divide-y divide-slate-100 text-xs">
+                      {cloudMediaFiles.map((mf) => (
+                        <div key={mf.id} className="py-3 flex items-center justify-between gap-3">
+                          <div className="min-w-0">
+                            <p className="font-bold text-slate-900 truncate">{mf.fileName}</p>
+                            <p className="text-[11px] text-slate-500 tabular-nums">
+                              {mf.fileType.toUpperCase()} • {(mf.fileSizeBytes / (1024 * 1024)).toFixed(2)} MB •{' '}
+                              {new Date(mf.createdAt).toLocaleString()}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              onClick={() => void handleDownloadCloudFile(mf)}
+                              className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-bold flex items-center gap-1"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              Download
+                            </button>
+                            <button
+                              onClick={() => {
+                                store.deleteMediaFile(mf.id, mf.storagePath, mf.storageBucket);
+                                showToast('Cloud media file deleted.');
+                              }}
+                              className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600"
+                              title="Delete cloud file"
                             >
                               <Trash2 className="w-4 h-4" />
                             </button>
@@ -2046,36 +2286,69 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                   </div>
                 </div>
 
-                <div className="lg:col-span-6 bg-white rounded-2xl border border-slate-200 p-6 space-y-3">
-                  <h3 className="text-sm font-bold text-slate-900 font-['Space_Grotesk']">
-                    My Support Tickets ({supportTickets.length})
-                  </h3>
-                  {supportTickets.length === 0 ? (
-                    <p className="text-xs text-slate-400 py-8 text-center">
-                      No tickets submitted yet.
-                    </p>
-                  ) : (
-                    <div className="space-y-3 max-h-[420px] overflow-y-auto">
-                      {supportTickets.map((t) => (
-                        <div key={t.id} className="p-3.5 rounded-xl border border-slate-200 space-y-1.5 text-xs">
-                          <div className="flex items-center justify-between">
-                            <span className="font-bold text-slate-900">
-                              #{t.id} • {t.subject}
-                            </span>
-                            <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-md bg-slate-100 text-slate-700">
-                              {t.status}
-                            </span>
-                          </div>
-                          <p className="text-slate-600">{t.message}</p>
-                          {t.adminReply && (
-                            <div className="p-2.5 rounded-lg bg-blue-50 border border-blue-100 text-blue-900">
-                              <strong>Support Reply:</strong> {t.adminReply}
+                <div className="lg:col-span-6 space-y-6">
+                  <div className="bg-white rounded-2xl border border-slate-200 p-6 space-y-3">
+                    <h3 className="text-sm font-bold text-slate-900 font-['Space_Grotesk']">
+                      My Support Tickets ({supportTickets.length})
+                    </h3>
+                    {supportTickets.length === 0 ? (
+                      <p className="text-xs text-slate-400 py-6 text-center">
+                        No tickets submitted yet.
+                      </p>
+                    ) : (
+                      <div className="space-y-3 max-h-[300px] overflow-y-auto">
+                        {supportTickets.map((t) => (
+                          <div key={t.id} className="p-3.5 rounded-xl border border-slate-200 space-y-1.5 text-xs">
+                            <div className="flex items-center justify-between">
+                              <span className="font-bold text-slate-900">
+                                #{t.id} • {t.subject}
+                              </span>
+                              <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-md bg-slate-100 text-slate-700">
+                                {t.status}
+                              </span>
                             </div>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  )}
+                            <p className="text-slate-600">{t.message}</p>
+                            {t.adminReply && (
+                              <div className="p-2.5 rounded-lg bg-blue-50 border border-blue-100 text-blue-900">
+                                <strong>Support Reply:</strong> {t.adminReply}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="bg-white rounded-2xl border border-slate-200 p-6 space-y-3">
+                    <h3 className="text-sm font-bold text-slate-900 font-['Space_Grotesk']">
+                      My Contact Enquiries ({enquiries.length})
+                    </h3>
+                    {enquiries.length === 0 ? (
+                      <p className="text-xs text-slate-400 py-4 text-center">
+                        No contact enquiries submitted under your email yet.
+                      </p>
+                    ) : (
+                      <div className="space-y-2.5 max-h-[260px] overflow-y-auto">
+                        {enquiries.map((enq) => (
+                          <div key={enq.id} className="p-3 rounded-xl border border-slate-200 space-y-1 text-xs">
+                            <div className="flex items-center justify-between">
+                              <span className="font-mono font-bold text-blue-700">{enq.enquiryCode}</span>
+                              <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-md bg-slate-100 text-slate-700">
+                                {enq.status.replace('_', ' ')}
+                              </span>
+                            </div>
+                            <p className="font-semibold text-slate-900">{enq.service} • {enq.subject}</p>
+                            <p className="text-slate-600">{enq.message}</p>
+                            {enq.adminNotes && (
+                              <div className="p-2 rounded-lg bg-emerald-50 border border-emerald-100 text-emerald-900">
+                                <strong>Admin Response:</strong> {enq.adminNotes}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
             )}

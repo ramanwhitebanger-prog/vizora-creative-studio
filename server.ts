@@ -6,6 +6,7 @@ import path from 'path';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 
 dotenv.config();
 
@@ -63,12 +64,18 @@ interface ServerProviderConfig {
 }
 
 interface ServerState {
+  adminUsername?: string;
+  adminEmail?: string;
+  adminRole?: 'super_admin' | 'admin';
   adminPasscodeHash?: string;
   adminPasscodeSalt?: string;
   users: ServerUser[];
   creditTransactions: any[];
   generationHistory: any[];
   projects: any[];
+  orders: any[];
+  enquiries: any[];
+  mediaFiles: any[];
   payments: any[];
   supportTickets: any[];
   notifications: any[];
@@ -159,6 +166,9 @@ function createDefaultState(): ServerState {
     creditTransactions: [],
     generationHistory: [],
     projects: [],
+    orders: [],
+    enquiries: [],
+    mediaFiles: [],
     payments: [],
     supportTickets: [],
     notifications: [
@@ -212,6 +222,9 @@ function loadServerState(): ServerState {
       return {
         ...createDefaultState(),
         ...parsed,
+        orders: Array.isArray(parsed.orders) ? parsed.orders : [],
+        enquiries: Array.isArray(parsed.enquiries) ? parsed.enquiries : [],
+        mediaFiles: Array.isArray(parsed.mediaFiles) ? parsed.mediaFiles : [],
         providerUsageLogs: Array.isArray(parsed.providerUsageLogs) ? parsed.providerUsageLogs : [],
         voiceClones: Array.isArray(parsed.voiceClones) ? parsed.voiceClones : [],
         aiTools: Array.from(toolMap.values()),
@@ -234,8 +247,18 @@ function persistServerState() {
   }
 }
 
+type AdminRole = 'super_admin' | 'admin';
+interface AdminSessionRecord {
+  username?: string;
+  email: string;
+  role: AdminRole;
+  supabaseUserId?: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
 // Active Admin Sessions stored strictly in server memory
-const adminSessions = new Map<string, { createdAt: number; expiresAt: number }>();
+const adminSessions = new Map<string, AdminSessionRecord>();
 
 function hashPasscode(passcode: string, salt?: string) {
   const s = salt || crypto.randomBytes(16).toString('hex');
@@ -272,7 +295,212 @@ function requireAdmin(req: Request, res: Response, next: NextFunction) {
     return res.status(401).json({ success: false, error: 'Admin session expired or invalid.' });
   }
 
+  (req as Request & { adminSession?: AdminSessionRecord }).adminSession = session;
   next();
+}
+
+function requireRole(...allowedRoles: AdminRole[]) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const session = (req as Request & { adminSession?: AdminSessionRecord }).adminSession;
+    if (!session || !allowedRoles.includes(session.role)) {
+      return res.status(403).json({
+        success: false,
+        error: 'Forbidden: insufficient administrator role permissions.',
+      });
+    }
+    next();
+  };
+}
+
+// ==========================================
+// Server-Side Supabase Admin Client (Service Role Key stays strictly server-side)
+// ==========================================
+let cachedSupabaseAdmin: SupabaseClient | null = null;
+function getSupabaseAdmin(): SupabaseClient | null {
+  const url = (process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || '').trim();
+  const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  if (!url || !serviceKey || !url.startsWith('https://') || serviceKey.length < 20) {
+    return null;
+  }
+  if (!cachedSupabaseAdmin) {
+    cachedSupabaseAdmin = createClient(url, serviceKey, {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+      },
+    });
+  }
+  return cachedSupabaseAdmin;
+}
+
+function getSupabaseAnonAuthClient(): SupabaseClient | null {
+  const url = (process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || '').trim();
+  const anonKey = (process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || '').trim();
+  if (!url || !anonKey || !url.startsWith('https://') || anonKey.length < 20) {
+    return null;
+  }
+  return createClient(url, anonKey, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+    },
+  });
+}
+
+function deriveAdminEmail(username: string, explicitEmail?: string): string {
+  const cleanExplicit = String(explicitEmail || '').trim().toLowerCase();
+  if (cleanExplicit && cleanExplicit.includes('@')) return cleanExplicit;
+  const cleanUser = String(username || '').trim().toLowerCase();
+  if (cleanUser.includes('@')) return cleanUser;
+  const slug = cleanUser.replace(/[^a-z0-9._-]/g, '') || 'admin';
+  return `${slug}@admin.vizoracreative.com`;
+}
+
+async function resolveAdminEmailByIdentifier(
+  supa: SupabaseClient,
+  identifier: string
+): Promise<string | null> {
+  const clean = identifier.trim().toLowerCase();
+  if (!clean) return null;
+  if (clean.includes('@')) return clean;
+
+  // Try profiles.username (if 005 migration applied)
+  try {
+    const { data, error } = await supa
+      .from('profiles')
+      .select('email, username')
+      .ilike('username', clean)
+      .maybeSingle();
+    if (!error && data?.email) {
+      return String(data.email).toLowerCase();
+    }
+  } catch {
+    // ignore if username column not migrated yet
+  }
+
+  // Fallback: inspect Supabase Auth user metadata / email prefix for matching username
+  try {
+    const { data: listData } = await supa.auth.admin.listUsers({ page: 1, perPage: 200 });
+    const match = (listData?.users || []).find((u) => {
+      const metaUser = String(u.user_metadata?.username || '').trim().toLowerCase();
+      const metaName = String(u.user_metadata?.full_name || '').trim().toLowerCase();
+      const emailPrefix = String(u.email || '').split('@')[0].toLowerCase();
+      return metaUser === clean || metaName === clean || emailPrefix === clean;
+    });
+    if (match?.email) return match.email.toLowerCase();
+  } catch {
+    // ignore
+  }
+
+  return null;
+}
+
+async function ensureSupabaseAdminAccount(params: {
+  supa: SupabaseClient;
+  username: string;
+  email: string;
+  password: string;
+  role?: AdminRole;
+}): Promise<{ userId: string; email: string; role: AdminRole }> {
+  const role: AdminRole = params.role || 'admin';
+  const cleanEmail = params.email.trim().toLowerCase();
+  const cleanUsername = params.username.trim();
+
+  let userId = '';
+  const { data: existingProfile } = await params.supa
+    .from('profiles')
+    .select('id')
+    .ilike('email', cleanEmail)
+    .maybeSingle();
+
+  if (existingProfile?.id) {
+    userId = existingProfile.id;
+  } else {
+    const { data: listData } = await params.supa.auth.admin.listUsers({ page: 1, perPage: 200 });
+    const existingAuth = (listData?.users || []).find(
+      (u) => String(u.email || '').toLowerCase() === cleanEmail
+    );
+    if (existingAuth?.id) {
+      userId = existingAuth.id;
+    }
+  }
+
+  if (!userId) {
+    const { data: created, error: createErr } = await params.supa.auth.admin.createUser({
+      email: cleanEmail,
+      password: params.password,
+      email_confirm: true,
+      user_metadata: {
+        full_name: cleanUsername,
+        username: cleanUsername,
+        role,
+      },
+    });
+    if (createErr || !created?.user?.id) {
+      throw new Error(createErr?.message || 'Failed to provision Supabase Admin Auth user.');
+    }
+    userId = created.user.id;
+  }
+
+  // Upsert profile (gracefully retry without username if migration 005 hasn't run yet)
+  const { error: profErr } = await params.supa.from('profiles').upsert({
+    id: userId,
+    name: cleanUsername,
+    username: cleanUsername,
+    email: cleanEmail,
+    status: 'active',
+    email_verified: true,
+  });
+  if (profErr && profErr.message.toLowerCase().includes('username')) {
+    await params.supa.from('profiles').upsert({
+      id: userId,
+      name: cleanUsername,
+      email: cleanEmail,
+      status: 'active',
+      email_verified: true,
+    });
+  }
+
+  await params.supa.from('user_roles').upsert({
+    user_id: userId,
+    role,
+  });
+
+  await params.supa
+    .from('credit_wallets')
+    .upsert({ user_id: userId, balance: 100, monthly_allowance: 100 }, { onConflict: 'user_id' });
+
+  return { userId, email: cleanEmail, role };
+}
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const SERVER_PLAN_CATALOG: Record<
+  string,
+  { name: string; priceINR: number; durationMonths: number; credits: number }
+> = {
+  free: { name: 'Free Starter', priceINR: 0, durationMonths: 12, credits: 5 },
+  pro_3m: { name: '3 Months Pro', priceINR: 399, durationMonths: 3, credits: 100 },
+  pro_plus_6m: { name: '6 Months Pro Plus', priceINR: 699, durationMonths: 6, credits: 150 },
+  pro_max_12m: { name: '12 Months Pro Max', priceINR: 1199, durationMonths: 12, credits: 250 },
+  credits_50: { name: 'Starter Pack (50 Credits)', priceINR: 99, durationMonths: 1, credits: 50 },
+  credits_120: { name: 'Creator Pack (120 Credits)', priceINR: 199, durationMonths: 1, credits: 120 },
+  credits_300: { name: 'Studio Pack (300 Credits)', priceINR: 399, durationMonths: 1, credits: 300 },
+};
+
+async function verifyCustomerJwtIfPresent(req: Request): Promise<{ id: string; email?: string } | null> {
+  const supa = getSupabaseAdmin();
+  if (!supa) return null;
+  const authHeader = req.headers.authorization || '';
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!token) return null;
+  try {
+    const { data, error } = await supa.auth.getUser(token);
+    if (error || !data?.user) return null;
+    return { id: data.user.id, email: data.user.email || undefined };
+  } catch {
+    return null;
+  }
 }
 
 // ==========================================
@@ -589,6 +817,227 @@ app.post('/api/support/tickets', (req, res) => {
   serverState.supportTickets.unshift(ticket);
   persistServerState();
   return res.json({ success: true, ticket });
+});
+
+// ==========================================
+// Contact Enquiries & Customer Orders Endpoints
+// ==========================================
+app.post('/api/enquiries', async (req, res) => {
+  const { userId, name, email, phone, service, subject, message } = req.body || {};
+  const cleanName = String(name || '').trim();
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  const cleanPhone = String(phone || '').trim();
+  const cleanService = String(service || subject || 'General Inquiry').trim();
+  const cleanSubject = String(subject || cleanService).trim();
+  const cleanMessage = String(message || '').trim();
+
+  if (cleanName.length < 2) {
+    return res.status(400).json({ success: false, error: 'Please enter your full name (min 2 characters).' });
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    return res.status(400).json({ success: false, error: 'Please provide a valid email address.' });
+  }
+  if (cleanPhone && cleanPhone.replace(/\D/g, '').length < 7) {
+    return res.status(400).json({ success: false, error: 'Please enter a valid phone number.' });
+  }
+  if (cleanMessage.length < 5) {
+    return res.status(400).json({ success: false, error: 'Message must be at least 5 characters.' });
+  }
+
+  // Duplicate submission guard within 30 seconds
+  const duplicate = serverState.enquiries.find(
+    (e) =>
+      e.email?.toLowerCase() === cleanEmail &&
+      e.message === cleanMessage &&
+      Date.now() - new Date(e.createdAt).getTime() < 30_000
+  );
+  if (duplicate) {
+    return res.status(409).json({
+      success: false,
+      error: `Duplicate submission detected. Your enquiry (${duplicate.enquiryCode}) was already received.`,
+    });
+  }
+
+  const verifiedAuthUser = await verifyCustomerJwtIfPresent(req);
+  const resolvedUserId = verifiedAuthUser?.id || (UUID_REGEX.test(String(userId || '')) ? String(userId) : undefined);
+
+  const now = new Date().toISOString();
+  const enquiryCode = `VIZ-ENQ-${Date.now().toString().slice(-6)}${Math.random().toString(36).slice(2, 4).toUpperCase()}`;
+
+  let savedRecord: any = {
+    id: `enq_${Date.now()}`,
+    enquiryCode,
+    userId: resolvedUserId || (userId && userId !== 'usr_guest' ? String(userId) : undefined),
+    name: cleanName,
+    email: cleanEmail,
+    phone: cleanPhone,
+    service: cleanService,
+    subject: cleanSubject,
+    message: cleanMessage,
+    status: 'new',
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const { data, error } = await supa
+      .from('enquiries')
+      .insert({
+        enquiry_code: enquiryCode,
+        user_id: resolvedUserId || null,
+        name: cleanName,
+        email: cleanEmail,
+        phone: cleanPhone,
+        service: cleanService,
+        subject: cleanSubject,
+        message: cleanMessage,
+        status: 'new',
+      })
+      .select()
+      .single();
+
+    if (error) {
+      return res.status(500).json({ success: false, error: `Database error: ${error.message}` });
+    }
+    savedRecord = {
+      id: data.id,
+      enquiryCode: data.enquiry_code,
+      userId: data.user_id || undefined,
+      name: data.name,
+      email: data.email,
+      phone: data.phone || '',
+      service: data.service,
+      subject: data.subject,
+      message: data.message,
+      status: data.status,
+      adminNotes: data.admin_notes || undefined,
+      createdAt: data.created_at,
+      updatedAt: data.updated_at,
+    };
+  }
+
+  serverState.enquiries.unshift(savedRecord);
+  persistServerState();
+  return res.status(201).json({ success: true, enquiry: savedRecord });
+});
+
+app.get('/api/orders', async (req, res) => {
+  const verifiedAuthUser = await verifyCustomerJwtIfPresent(req);
+  const requestedUserId = verifiedAuthUser?.id || String(req.query.userId || '').trim();
+  if (!requestedUserId || requestedUserId === 'usr_guest') {
+    return res.status(401).json({ success: false, error: 'Authentication required to view orders.' });
+  }
+
+  const supa = getSupabaseAdmin();
+  if (supa && UUID_REGEX.test(requestedUserId)) {
+    const { data, error } = await supa
+      .from('orders')
+      .select('*')
+      .eq('user_id', requestedUserId)
+      .order('created_at', { ascending: false });
+    if (!error && Array.isArray(data)) {
+      return res.json({
+        success: true,
+        orders: data.map((row: any) => ({
+          id: row.id,
+          orderNumber: row.order_number,
+          userId: row.user_id,
+          customerName: row.customer_name,
+          customerEmail: row.customer_email,
+          serviceName: row.service_name,
+          planId: row.plan_id,
+          amountINR: Number(row.amount_inr || 0),
+          paymentMethod: row.payment_method,
+          status: row.status,
+          transactionRef: row.transaction_ref,
+          notes: row.notes,
+          createdAt: row.created_at,
+          updatedAt: row.updated_at,
+        })),
+      });
+    }
+  }
+
+  return res.json({
+    success: true,
+    orders: serverState.orders.filter((o) => o.userId === requestedUserId),
+  });
+});
+
+app.post('/api/orders', async (req, res) => {
+  const { userId, customerName, customerEmail, serviceName, planId, amountINR, paymentMethod = 'manual', notes } = req.body || {};
+  const verifiedAuthUser = await verifyCustomerJwtIfPresent(req);
+  const resolvedUserId = verifiedAuthUser?.id || String(userId || '').trim();
+  if (!resolvedUserId || resolvedUserId === 'usr_guest') {
+    return res.status(401).json({ success: false, error: 'Please sign in before placing an order.' });
+  }
+  const cleanService = String(serviceName || '').trim();
+  if (!cleanService) {
+    return res.status(400).json({ success: false, error: 'Service name is required.' });
+  }
+  const numericAmount = Math.max(0, Number(amountINR) || 0);
+  const now = new Date().toISOString();
+  const orderNumber = `VIZ-ORD-${Date.now().toString().slice(-6)}`;
+
+  let savedOrder: any = {
+    id: `ord_${Date.now()}`,
+    orderNumber,
+    userId: resolvedUserId,
+    customerName: String(customerName || 'Creator').trim(),
+    customerEmail: String(customerEmail || verifiedAuthUser?.email || '').trim(),
+    serviceName: cleanService,
+    planId: planId ? String(planId) : undefined,
+    amountINR: numericAmount,
+    paymentMethod,
+    status: 'pending',
+    notes: notes ? String(notes).trim() : undefined,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const supa = getSupabaseAdmin();
+  if (supa && UUID_REGEX.test(resolvedUserId)) {
+    const { data, error } = await supa
+      .from('orders')
+      .insert({
+        order_number: orderNumber,
+        user_id: resolvedUserId,
+        customer_name: savedOrder.customerName,
+        customer_email: savedOrder.customerEmail,
+        service_name: cleanService,
+        plan_id: savedOrder.planId || null,
+        amount_inr: numericAmount,
+        payment_method: paymentMethod,
+        status: 'pending',
+        notes: savedOrder.notes || null,
+      })
+      .select()
+      .single();
+    if (error) {
+      return res.status(500).json({ success: false, error: error.message });
+    }
+    savedOrder = {
+      id: data.id,
+      orderNumber: data.order_number,
+      userId: data.user_id,
+      customerName: data.customer_name,
+      customerEmail: data.customer_email,
+      serviceName: data.service_name,
+      planId: data.plan_id,
+      amountINR: Number(data.amount_inr || 0),
+      paymentMethod: data.payment_method,
+      status: data.status,
+      transactionRef: data.transaction_ref,
+      notes: data.notes,
+      createdAt: data.created_at,
+      updatedAt: data.updated_at,
+    };
+  }
+
+  serverState.orders.unshift(savedOrder);
+  persistServerState();
+  return res.status(201).json({ success: true, order: savedOrder });
 });
 
 // ==========================================
@@ -2619,38 +3068,183 @@ app.get('/api/elevenlabs/dubbing/:dubbingId', async (req, res) => {
 });
 
 // ==========================================
-// Payment Verification Endpoint
+// Payment Verification Endpoint (Creates Verified Order + Payment + Subscription)
 // ==========================================
-app.post('/api/payment/verify', (req, res) => {
-  const { paymentMethod, orderId, transactionRef, amount, planId, userId, userEmail, planName } = req.body || {};
+app.post('/api/payment/verify', async (req, res) => {
+  const {
+    paymentMethod = 'razorpay',
+    orderId,
+    transactionRef,
+    amount,
+    planId,
+    userId,
+    userName,
+    userEmail,
+    planName,
+  } = req.body || {};
 
   if (!orderId || !planId) {
     return res.status(400).json({ success: false, error: 'Missing payment verification details.' });
   }
-  if (paymentMethod === 'upi' && (!transactionRef || String(transactionRef).trim().length < 8)) {
-    return res.status(400).json({ success: false, error: 'Invalid 12-digit UPI UTR reference.' });
+
+  const catalogEntry = SERVER_PLAN_CATALOG[String(planId)];
+  const requestedAmount = Number(amount);
+  if (catalogEntry && Number.isFinite(requestedAmount) && requestedAmount !== catalogEntry.priceINR) {
+    return res.status(400).json({
+      success: false,
+      error: `Payment amount mismatch for ${catalogEntry.name}. Expected ₹${catalogEntry.priceINR}.`,
+    });
   }
+
+  const cleanRef = String(transactionRef || '').trim();
+  if (paymentMethod === 'upi') {
+    if (!cleanRef || cleanRef.length < 10 || !/^[a-zA-Z0-9_-]{10,40}$/.test(cleanRef)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid UPI UTR / Bank Reference number (minimum 10 alphanumeric characters).',
+      });
+    }
+  }
+
+  const verifiedAuthUser = await verifyCustomerJwtIfPresent(req);
+  const resolvedUserId = verifiedAuthUser?.id || String(userId || 'usr_c71289').trim();
+  const resolvedEmail = String(verifiedAuthUser?.email || userEmail || 'customer@vizoracreative.com').trim();
+  const resolvedName = String(userName || resolvedEmail.split('@')[0] || 'Creator').trim();
 
   const receiptId = `VIZ-REC-${Date.now().toString().slice(-6)}`;
   const verifiedAt = new Date().toISOString();
-  const txRef = String(transactionRef || `TXN_${Date.now()}`);
+  const txRef = cleanRef || `TXN_${Date.now()}`;
+  const finalAmount = catalogEntry ? catalogEntry.priceINR : Math.max(0, requestedAmount || 0);
+  const finalPlanName = catalogEntry?.name || String(planName || planId);
+  const creditsDelta = catalogEntry?.credits || 0;
+  const durationMonths = catalogEntry?.durationMonths || 1;
 
-  const paymentRecord = {
+  let paymentRecord: any = {
     id: `pay_${Date.now()}`,
-    orderId,
+    orderId: String(orderId),
     receiptId,
-    userId: userId || 'usr_c71289',
-    userEmail: userEmail || 'customer@vizoracreative.com',
-    planId,
-    planName: planName || planId,
-    amountINR: Number(amount) || 0,
-    paymentMethod: paymentMethod || 'razorpay',
+    userId: resolvedUserId,
+    userEmail: resolvedEmail,
+    planId: String(planId),
+    planName: finalPlanName,
+    amountINR: finalAmount,
+    paymentMethod: paymentMethod === 'upi' ? 'upi' : 'razorpay',
     status: 'verified',
     transactionRef: txRef,
     timestamp: verifiedAt,
     merchantUpiId: serverState.adminSettings.merchantUpiId,
   };
+
+  let orderRecord: any = {
+    id: `ord_${Date.now()}`,
+    orderNumber: String(orderId),
+    userId: resolvedUserId,
+    customerName: resolvedName,
+    customerEmail: resolvedEmail,
+    serviceName: finalPlanName,
+    planId: String(planId),
+    amountINR: finalAmount,
+    paymentMethod: paymentMethod === 'upi' ? 'upi' : 'razorpay',
+    status: 'completed',
+    transactionRef: txRef,
+    notes: `Verified via ${paymentMethod.toUpperCase()} (${receiptId})`,
+    createdAt: verifiedAt,
+    updatedAt: verifiedAt,
+  };
+
+  const supa = getSupabaseAdmin();
+  if (supa && UUID_REGEX.test(resolvedUserId)) {
+    try {
+      const expiresAt = new Date(
+        Date.now() + durationMonths * 30 * 24 * 60 * 60 * 1000
+      ).toISOString();
+
+      const [{ data: ordRow, error: ordErr }, { data: payRow, error: payErr }] = await Promise.all([
+        supa
+          .from('orders')
+          .insert({
+            order_number: String(orderId),
+            user_id: resolvedUserId,
+            customer_name: resolvedName,
+            customer_email: resolvedEmail,
+            service_name: finalPlanName,
+            plan_id: String(planId),
+            amount_inr: finalAmount,
+            payment_method: paymentMethod === 'upi' ? 'upi' : 'razorpay',
+            status: 'completed',
+            transaction_ref: txRef,
+            notes: orderRecord.notes,
+          })
+          .select()
+          .single(),
+        supa
+          .from('payments')
+          .insert({
+            user_id: resolvedUserId,
+            user_email: resolvedEmail,
+            order_id: String(orderId),
+            receipt_id: receiptId,
+            plan_id: String(planId),
+            plan_name: finalPlanName,
+            amount_inr: finalAmount,
+            payment_method: paymentMethod === 'upi' ? 'upi' : 'razorpay',
+            status: 'verified',
+            transaction_ref: txRef,
+            merchant_upi_id: serverState.adminSettings.merchantUpiId,
+            notes: `Activated ${finalPlanName}`,
+          })
+          .select()
+          .single(),
+      ]);
+
+      if (ordErr) return res.status(500).json({ success: false, error: ordErr.message });
+      if (payErr) return res.status(500).json({ success: false, error: payErr.message });
+
+      if (ordRow) orderRecord = { ...orderRecord, id: ordRow.id, createdAt: ordRow.created_at, updatedAt: ordRow.updated_at };
+      if (payRow) paymentRecord = { ...paymentRecord, id: payRow.id, timestamp: payRow.created_at };
+
+      if (!String(planId).startsWith('credits_')) {
+        await supa.from('subscriptions').insert({
+          user_id: resolvedUserId,
+          plan_id: String(planId),
+          plan_name: finalPlanName,
+          status: 'active',
+          expires_at: expiresAt,
+        });
+      }
+
+      if (creditsDelta > 0) {
+        const { data: wallet } = await supa
+          .from('credit_wallets')
+          .select('balance, total_earned')
+          .eq('user_id', resolvedUserId)
+          .maybeSingle();
+        const nextBalance = Number(wallet?.balance || 0) + creditsDelta;
+        await supa
+          .from('credit_wallets')
+          .upsert({
+            user_id: resolvedUserId,
+            balance: nextBalance,
+            total_earned: Number(wallet?.total_earned || 0) + creditsDelta,
+            updated_at: verifiedAt,
+          });
+        await supa.from('credit_transactions').insert({
+          user_id: resolvedUserId,
+          tool_name: finalPlanName,
+          amount: creditsDelta,
+          type: 'purchase',
+          balance_after: nextBalance,
+          description: `Activated ${finalPlanName} (${receiptId})`,
+          reference_id: receiptId,
+        });
+      }
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Supabase billing sync failed.' });
+    }
+  }
+
   serverState.payments.unshift(paymentRecord);
+  serverState.orders.unshift(orderRecord);
   persistServerState();
 
   return res.json({
@@ -2659,44 +3253,163 @@ app.post('/api/payment/verify', (req, res) => {
     receiptId,
     transactionRef: txRef,
     verifiedAt,
+    payment: paymentRecord,
+    order: orderRecord,
     message: 'Payment successfully verified by Vizora Merchant Gateway.',
   });
 });
 
 // ==========================================
-// Admin Authentication Endpoints
+// Public Website Settings (Non-secret fields only)
 // ==========================================
-app.get('/api/admin/auth/status', (_req, res) => {
+app.get('/api/public/settings', (_req, res) => {
+  return res.json({
+    success: true,
+    settings: {
+      businessName: serverState.adminSettings.businessName,
+      supportPhone: serverState.adminSettings.supportPhone,
+      announcementBanner: serverState.adminSettings.announcementBanner,
+    },
+  });
+});
+
+// ==========================================
+// Admin Authentication & Role-Based Access
+// ==========================================
+app.get('/api/admin/auth/status', async (_req, res) => {
   const envConfigured = Boolean(process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0);
-  const initialized = envConfigured || Boolean(serverState.adminPasscodeHash);
+  const supa = getSupabaseAdmin();
+  let supabaseAdminExists = false;
+  if (supa) {
+    try {
+      const { count } = await supa
+        .from('user_roles')
+        .select('user_id', { count: 'exact', head: true })
+        .in('role', ['admin', 'super_admin']);
+      supabaseAdminExists = Boolean(count && count > 0);
+    } catch {
+      // ignore if tables not migrated yet
+    }
+  }
+  const initialized = envConfigured || Boolean(serverState.adminPasscodeHash) || supabaseAdminExists;
   return res.json({
     success: true,
     initialized,
     envPasscodeConfigured: envConfigured,
+    supabaseConnected: Boolean(supa),
+    supabaseAdminExists,
+    requiresEmail: true,
   });
 });
 
-app.post('/api/admin/auth/setup', (req, res) => {
-  const { passcode } = req.body || {};
-  if (process.env.ADMIN_PASSCODE || serverState.adminPasscodeHash) {
+app.get('/api/admin/auth/me', requireAdmin, (req, res) => {
+  const session = (req as Request & { adminSession?: AdminSessionRecord }).adminSession;
+  return res.json({
+    success: true,
+    admin: session
+      ? {
+          username: session.username || session.email,
+          email: session.email,
+          role: session.role,
+          supabaseUserId: session.supabaseUserId,
+        }
+      : null,
+  });
+});
+
+app.post('/api/admin/auth/setup', async (req, res) => {
+  const { username, email, password, passcode } = req.body || {};
+  const supa = getSupabaseAdmin();
+  let supabaseAdminExists = false;
+  if (supa) {
+    try {
+      const { count } = await supa
+        .from('user_roles')
+        .select('user_id', { count: 'exact', head: true })
+        .in('role', ['admin', 'super_admin']);
+      supabaseAdminExists = Boolean(count && count > 0);
+    } catch {
+      // ignore
+    }
+  }
+
+  if (process.env.ADMIN_PASSCODE || serverState.adminPasscodeHash || supabaseAdminExists) {
     return res.status(409).json({
       success: false,
-      error: 'Admin passcode is already configured. Please sign in.',
+      error: 'Admin account is already configured. Please sign in.',
     });
   }
-  if (!passcode || String(passcode).trim().length < 6) {
+
+  const rawIdentifier = String(username || email || '').trim();
+  const cleanPass = String(password || passcode || '').trim();
+  if (!rawIdentifier || rawIdentifier.length < 3) {
     return res.status(400).json({
       success: false,
-      error: 'Admin passcode must be at least 6 characters.',
+      error: 'Admin username or email must be at least 3 characters.',
     });
   }
-  const { hash, salt } = hashPasscode(String(passcode).trim());
+  if (!cleanPass || cleanPass.length < 6) {
+    return res.status(400).json({
+      success: false,
+      error: 'Admin password must be at least 6 characters.',
+    });
+  }
+
+  const cleanUsername = rawIdentifier.includes('@')
+    ? rawIdentifier.split('@')[0]
+    : rawIdentifier;
+  const resolvedEmail = deriveAdminEmail(rawIdentifier, email);
+
+  const { hash, salt } = hashPasscode(cleanPass);
+  serverState.adminUsername = cleanUsername.toLowerCase();
+  serverState.adminEmail = resolvedEmail;
+  serverState.adminRole = 'admin';
   serverState.adminPasscodeHash = hash;
   serverState.adminPasscodeSalt = salt;
+
+  let supabaseUserId: string | undefined;
+  let supabaseSession: { access_token: string; refresh_token: string } | undefined;
+
+  if (supa) {
+    try {
+      const provisioned = await ensureSupabaseAdminAccount({
+        supa,
+        username: cleanUsername,
+        email: resolvedEmail,
+        password: cleanPass,
+        role: 'admin',
+      });
+      supabaseUserId = provisioned.userId;
+
+      const anonClient = getSupabaseAnonAuthClient();
+      if (anonClient) {
+        const { data: signInData } = await anonClient.auth.signInWithPassword({
+          email: provisioned.email,
+          password: cleanPass,
+        });
+        if (signInData?.session) {
+          supabaseSession = {
+            access_token: signInData.session.access_token,
+            refresh_token: signInData.session.refresh_token,
+          };
+        }
+      }
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to create initial Supabase admin account.',
+      });
+    }
+  }
+
   persistServerState();
 
   const token = crypto.randomBytes(32).toString('hex');
   adminSessions.set(token, {
+    username: cleanUsername,
+    email: resolvedEmail,
+    role: 'admin',
+    supabaseUserId,
     createdAt: Date.now(),
     expiresAt: Date.now() + 8 * 60 * 60 * 1000,
   });
@@ -2704,38 +3417,190 @@ app.post('/api/admin/auth/setup', (req, res) => {
   return res.json({
     success: true,
     token,
-    message: 'Admin password configured and session activated.',
+    admin: {
+      username: cleanUsername,
+      email: resolvedEmail,
+      role: 'admin',
+      supabaseUserId,
+    },
+    ...(supabaseSession ? { supabaseSession } : {}),
+    message: 'Initial admin account created and secured.',
   });
 });
 
-app.post('/api/admin/auth/login', (req, res) => {
-  const { passcode } = req.body || {};
-  if (!passcode) {
-    return res.status(400).json({ success: false, error: 'Passcode is required.' });
-  }
+app.post('/api/admin/auth/login', async (req, res) => {
+  const { username, email, password, passcode } = req.body || {};
+  const rawIdentifier = String(username || email || '').trim();
+  const cleanIdentifier = rawIdentifier.toLowerCase();
+  const cleanPass = String(password || passcode || '').trim();
 
-  let valid = false;
-  if (process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim()) {
-    valid = safeCompareStrings(String(passcode).trim(), process.env.ADMIN_PASSCODE.trim());
-  } else if (serverState.adminPasscodeHash && serverState.adminPasscodeSalt) {
-    valid = verifyPasscode(
-      String(passcode).trim(),
-      serverState.adminPasscodeHash,
-      serverState.adminPasscodeSalt
-    );
-  } else {
-    return res.status(412).json({
+  if (!cleanIdentifier || !cleanPass) {
+    return res.status(400).json({
       success: false,
-      error: 'Admin passcode not yet initialized. Complete first-run setup.',
+      error: 'Admin username and password are required.',
     });
   }
 
-  if (!valid) {
-    return res.status(401).json({ success: false, error: 'Incorrect admin passcode.' });
+  const supa = getSupabaseAdmin();
+  const anonClient = getSupabaseAnonAuthClient();
+  const envPass = process.env.ADMIN_PASSCODE?.trim();
+  const envUsername = process.env.ADMIN_USERNAME?.trim().toLowerCase();
+  const envEmail = process.env.ADMIN_EMAIL?.trim().toLowerCase();
+
+  // 1. Primary path: Real Supabase Auth + user_roles verification when Supabase is configured
+  if (supa && anonClient) {
+    let targetEmail = await resolveAdminEmailByIdentifier(supa, cleanIdentifier);
+
+    // If env ADMIN_PASSCODE is configured and matches and Supabase admin hasn't been created yet, provision once
+    if (
+      !targetEmail &&
+      envPass &&
+      safeCompareStrings(cleanPass, envPass) &&
+      (!envUsername || safeCompareStrings(cleanIdentifier, envUsername))
+    ) {
+      const derived = deriveAdminEmail(rawIdentifier, envEmail);
+      await ensureSupabaseAdminAccount({
+        supa,
+        username: rawIdentifier,
+        email: derived,
+        password: cleanPass,
+        role: 'admin',
+      });
+      targetEmail = derived;
+    }
+
+    if (!targetEmail) {
+      return res.status(401).json({
+        success: false,
+        error: 'Invalid admin username or password.',
+      });
+    }
+
+    const { data: authData, error: authErr } = await anonClient.auth.signInWithPassword({
+      email: targetEmail,
+      password: cleanPass,
+    });
+
+    if (authErr || !authData?.user || !authData?.session) {
+      return res.status(401).json({
+        success: false,
+        error: 'Invalid admin username or password.',
+      });
+    }
+
+    const [{ data: roleRow }, { data: profileRow }] = await Promise.all([
+      supa.from('user_roles').select('role').eq('user_id', authData.user.id).maybeSingle(),
+      supa.from('profiles').select('name, status').eq('id', authData.user.id).maybeSingle(),
+    ]);
+
+    const dbRole = roleRow?.role;
+    if (dbRole !== 'admin' && dbRole !== 'super_admin') {
+      return res.status(403).json({
+        success: false,
+        error: 'Access denied: customer accounts cannot access the Admin Dashboard.',
+      });
+    }
+
+    if (profileRow?.status === 'suspended') {
+      return res.status(403).json({
+        success: false,
+        error: 'This administrator account is suspended.',
+      });
+    }
+
+    const assignedRole: AdminRole = dbRole === 'super_admin' ? 'super_admin' : 'admin';
+    const resolvedUsername =
+      (authData.user.user_metadata?.username as string) ||
+      profileRow?.name ||
+      rawIdentifier;
+
+    const token = crypto.randomBytes(32).toString('hex');
+    adminSessions.set(token, {
+      username: resolvedUsername,
+      email: authData.user.email || targetEmail,
+      role: assignedRole,
+      supabaseUserId: authData.user.id,
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 8 * 60 * 60 * 1000,
+    });
+
+    return res.json({
+      success: true,
+      token,
+      admin: {
+        username: resolvedUsername,
+        email: authData.user.email || targetEmail,
+        role: assignedRole,
+        supabaseUserId: authData.user.id,
+      },
+      supabaseSession: {
+        access_token: authData.session.access_token,
+        refresh_token: authData.session.refresh_token,
+      },
+      expiresInSeconds: 8 * 3600,
+    });
+  }
+
+  // 2. Server-verified scrypt / env fallback when Supabase Service Role is not yet configured in Secrets
+  let validPass = false;
+  let validIdentifier = false;
+  const assignedRole: AdminRole = serverState.adminRole || 'admin';
+  let resolvedEmail = cleanIdentifier.includes('@') ? cleanIdentifier : deriveAdminEmail(cleanIdentifier);
+  let resolvedUsername = rawIdentifier;
+
+  if (envPass) {
+    validPass = safeCompareStrings(cleanPass, envPass);
+    if (envUsername && safeCompareStrings(cleanIdentifier, envUsername)) {
+      validIdentifier = true;
+      resolvedUsername = process.env.ADMIN_USERNAME!.trim();
+      resolvedEmail = envEmail || deriveAdminEmail(resolvedUsername);
+    } else if (envEmail && safeCompareStrings(cleanIdentifier, envEmail)) {
+      validIdentifier = true;
+      resolvedEmail = envEmail;
+    } else if (serverState.adminUsername && safeCompareStrings(cleanIdentifier, serverState.adminUsername.toLowerCase())) {
+      validIdentifier = true;
+      resolvedUsername = serverState.adminUsername;
+      resolvedEmail = serverState.adminEmail || deriveAdminEmail(resolvedUsername);
+    } else if (serverState.adminEmail && safeCompareStrings(cleanIdentifier, serverState.adminEmail.toLowerCase())) {
+      validIdentifier = true;
+      resolvedEmail = serverState.adminEmail;
+    } else if (!envUsername && !envEmail && !serverState.adminUsername && !serverState.adminEmail) {
+      validIdentifier = cleanIdentifier.length >= 3;
+    }
+  } else if (serverState.adminPasscodeHash && serverState.adminPasscodeSalt) {
+    validPass = verifyPasscode(cleanPass, serverState.adminPasscodeHash, serverState.adminPasscodeSalt);
+    if (serverState.adminUsername && safeCompareStrings(cleanIdentifier, serverState.adminUsername.toLowerCase())) {
+      validIdentifier = true;
+      resolvedUsername = serverState.adminUsername;
+      resolvedEmail = serverState.adminEmail || deriveAdminEmail(resolvedUsername);
+    } else if (serverState.adminEmail && safeCompareStrings(cleanIdentifier, serverState.adminEmail.toLowerCase())) {
+      validIdentifier = true;
+      resolvedEmail = serverState.adminEmail;
+      resolvedUsername = serverState.adminUsername || rawIdentifier;
+    } else if (!serverState.adminUsername && !serverState.adminEmail) {
+      validIdentifier = cleanIdentifier.length >= 3;
+      serverState.adminUsername = cleanIdentifier;
+      persistServerState();
+    }
+  } else {
+    return res.status(412).json({
+      success: false,
+      error: 'Admin account not yet initialized. Complete first-run setup.',
+    });
+  }
+
+  if (!validPass || !validIdentifier) {
+    return res.status(401).json({
+      success: false,
+      error: 'Invalid admin username or password.',
+    });
   }
 
   const token = crypto.randomBytes(32).toString('hex');
   adminSessions.set(token, {
+    username: resolvedUsername,
+    email: resolvedEmail,
+    role: assignedRole,
     createdAt: Date.now(),
     expiresAt: Date.now() + 8 * 60 * 60 * 1000,
   });
@@ -2743,8 +3608,64 @@ app.post('/api/admin/auth/login', (req, res) => {
   return res.json({
     success: true,
     token,
+    admin: { username: resolvedUsername, email: resolvedEmail, role: assignedRole },
     expiresInSeconds: 8 * 3600,
   });
+});
+
+app.post('/api/admin/auth/change-password', requireAdmin, requireRole('admin', 'super_admin'), async (req, res) => {
+  if (process.env.ADMIN_PASSCODE?.trim()) {
+    return res.status(409).json({
+      success: false,
+      error: 'ADMIN_PASSCODE is managed via environment Secrets. Update it in Secrets settings.',
+    });
+  }
+  const { currentPassword, newPassword } = req.body || {};
+  if (!currentPassword || !newPassword || String(newPassword).trim().length < 6) {
+    return res.status(400).json({
+      success: false,
+      error: 'Current password and new password (min 6 chars) are required.',
+    });
+  }
+  const session = (req as Request & { adminSession?: AdminSessionRecord }).adminSession;
+  const supa = getSupabaseAdmin();
+
+  if (supa && session?.supabaseUserId) {
+    const anon = getSupabaseAnonAuthClient();
+    if (anon) {
+      const { error: checkErr } = await anon.auth.signInWithPassword({
+        email: session.email,
+        password: String(currentPassword).trim(),
+      });
+      if (checkErr) {
+        return res.status(401).json({ success: false, error: 'Current admin password is incorrect.' });
+      }
+    }
+    const { error: updErr } = await supa.auth.admin.updateUserById(session.supabaseUserId, {
+      password: String(newPassword).trim(),
+    });
+    if (updErr) {
+      return res.status(500).json({ success: false, error: updErr.message });
+    }
+  } else {
+    if (!serverState.adminPasscodeHash || !serverState.adminPasscodeSalt) {
+      return res.status(400).json({ success: false, error: 'Admin password store missing.' });
+    }
+    const validCurrent = verifyPasscode(
+      String(currentPassword).trim(),
+      serverState.adminPasscodeHash,
+      serverState.adminPasscodeSalt
+    );
+    if (!validCurrent) {
+      return res.status(401).json({ success: false, error: 'Current admin password is incorrect.' });
+    }
+  }
+
+  const { hash, salt } = hashPasscode(String(newPassword).trim());
+  serverState.adminPasscodeHash = hash;
+  serverState.adminPasscodeSalt = salt;
+  persistServerState();
+  return res.json({ success: true, message: 'Admin password updated securely.' });
 });
 
 app.post('/api/admin/auth/logout', (req, res) => {
@@ -2754,13 +3675,274 @@ app.post('/api/admin/auth/logout', (req, res) => {
   return res.json({ success: true });
 });
 
-// ==========================================
-// Protected Admin Management APIs
-// ==========================================
-app.get('/api/admin/overview', requireAdmin, (_req, res) => {
+app.post('/api/admin/auth/supabase-exchange', async (req, res) => {
+  const supa = getSupabaseAdmin();
+  if (!supa) {
+    return res.status(503).json({
+      success: false,
+      error: 'Server SUPABASE_SERVICE_ROLE_KEY is not configured. Use Admin Username & Password sign-in.',
+    });
+  }
+  const authHeader = req.headers.authorization || '';
+  const accessToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!accessToken) {
+    return res.status(401).json({ success: false, error: 'Supabase access token required.' });
+  }
+
+  const { data: userData, error: userErr } = await supa.auth.getUser(accessToken);
+  if (userErr || !userData?.user) {
+    return res.status(401).json({ success: false, error: 'Invalid or expired Supabase session.' });
+  }
+
+  const { data: roleRow } = await supa
+    .from('user_roles')
+    .select('role')
+    .eq('user_id', userData.user.id)
+    .maybeSingle();
+
+  const dbRole = roleRow?.role;
+  if (dbRole !== 'admin' && dbRole !== 'super_admin') {
+    return res.status(403).json({
+      success: false,
+      error: 'Access denied: customer accounts cannot access the Admin Dashboard.',
+    });
+  }
+
+  const token = crypto.randomBytes(32).toString('hex');
+  const assignedRole: AdminRole = dbRole === 'super_admin' ? 'super_admin' : 'admin';
+  const username =
+    (userData.user.user_metadata?.username as string) ||
+    (userData.user.user_metadata?.full_name as string) ||
+    userData.user.email ||
+    'Admin';
+
+  adminSessions.set(token, {
+    username,
+    email: userData.user.email || 'admin@vizoracreative.com',
+    role: assignedRole,
+    supabaseUserId: userData.user.id,
+    createdAt: Date.now(),
+    expiresAt: Date.now() + 8 * 60 * 60 * 1000,
+  });
+
   return res.json({
     success: true,
+    token,
+    admin: {
+      username,
+      email: userData.user.email,
+      role: assignedRole,
+      supabaseUserId: userData.user.id,
+    },
+    expiresInSeconds: 8 * 3600,
+  });
+});
+
+// ==========================================
+// Protected Admin Management APIs (Role-Checked)
+// ==========================================
+app.get('/api/admin/overview', requireAdmin, requireRole('admin', 'super_admin'), async (req, res) => {
+  const session = (req as Request & { adminSession?: AdminSessionRecord }).adminSession;
+  const supa = getSupabaseAdmin();
+
+  if (supa) {
+    try {
+      const [profRes, rolesRes, walletRes, subRes, ordRes, enqRes, payRes, projRes, mfRes, tktRes, histRes, txnRes, notifRes] =
+        await Promise.all([
+          supa.from('profiles').select('*').order('created_at', { ascending: false }),
+          supa.from('user_roles').select('*'),
+          supa.from('credit_wallets').select('*'),
+          supa.from('subscriptions').select('*').order('created_at', { ascending: false }),
+          supa.from('orders').select('*').order('created_at', { ascending: false }),
+          supa.from('enquiries').select('*').order('created_at', { ascending: false }),
+          supa.from('payments').select('*').order('created_at', { ascending: false }),
+          supa.from('projects').select('*').order('updated_at', { ascending: false }),
+          supa.from('media_files').select('*').order('created_at', { ascending: false }),
+          supa.from('support_tickets').select('*').order('created_at', { ascending: false }),
+          supa.from('generation_history').select('*').order('created_at', { ascending: false }).limit(250),
+          supa.from('credit_transactions').select('*').order('created_at', { ascending: false }).limit(250),
+          supa.from('notifications').select('*').order('created_at', { ascending: false }),
+        ]);
+
+      const roleMap = new Map<string, string>();
+      (rolesRes.data || []).forEach((r: any) => roleMap.set(r.user_id, r.role));
+      const walletMap = new Map<string, number>();
+      (walletRes.data || []).forEach((w: any) => walletMap.set(w.user_id, Number(w.balance || 0)));
+      const subMap = new Map<string, any>();
+      (subRes.data || []).forEach((s: any) => {
+        if (!subMap.has(s.user_id)) subMap.set(s.user_id, s);
+      });
+
+      const supaUsers = (profRes.data || []).map((p: any) => {
+        const sub = subMap.get(p.id);
+        const r = roleMap.get(p.id) || 'customer';
+        return {
+          id: p.id,
+          name: p.name,
+          email: p.email,
+          role: r === 'admin' || r === 'super_admin' ? 'admin' : 'customer',
+          avatarUrl: p.avatar_url || '',
+          createdAt: p.created_at,
+          subscriptionPlanId: sub?.plan_id || 'free',
+          subscriptionStatus: sub?.status || 'active',
+          subscriptionExpiry: sub?.expires_at || p.created_at,
+          aiCreditsBalance: walletMap.get(p.id) ?? 15,
+          storageUsedMB: Number(p.storage_used_mb || 0),
+          phone: p.phone || undefined,
+          status: p.status || 'active',
+          emailVerified: Boolean(p.email_verified),
+          lastLoginAt: p.last_login_at || p.created_at,
+        };
+      });
+
+      return res.json({
+        success: true,
+        source: 'supabase',
+        currentAdmin: session ? { email: session.email, role: session.role } : null,
+        users: supaUsers.length > 0 ? supaUsers : serverState.users,
+        orders: (ordRes.data || []).map((row: any) => ({
+          id: row.id,
+          orderNumber: row.order_number,
+          userId: row.user_id || '',
+          customerName: row.customer_name,
+          customerEmail: row.customer_email,
+          serviceName: row.service_name,
+          planId: row.plan_id || undefined,
+          amountINR: Number(row.amount_inr || 0),
+          paymentMethod: row.payment_method,
+          status: row.status,
+          transactionRef: row.transaction_ref || undefined,
+          notes: row.notes || undefined,
+          createdAt: row.created_at,
+          updatedAt: row.updated_at,
+        })),
+        enquiries: (enqRes.data || []).map((row: any) => ({
+          id: row.id,
+          enquiryCode: row.enquiry_code,
+          userId: row.user_id || undefined,
+          name: row.name,
+          email: row.email,
+          phone: row.phone || '',
+          service: row.service,
+          subject: row.subject,
+          message: row.message,
+          status: row.status,
+          adminNotes: row.admin_notes || undefined,
+          createdAt: row.created_at,
+          updatedAt: row.updated_at,
+        })),
+        mediaFiles: (mfRes.data || []).map((row: any) => ({
+          id: row.id,
+          userId: row.user_id,
+          projectId: row.project_id || undefined,
+          fileName: row.file_name,
+          fileType: row.file_type,
+          mimeType: row.mime_type,
+          fileSizeBytes: Number(row.file_size_bytes || 0),
+          storageBucket: row.storage_bucket,
+          storagePath: row.storage_path,
+          publicUrl: row.public_url,
+          createdAt: row.created_at,
+        })),
+        projects: (projRes.data || []).map((row: any) => ({
+          id: row.id,
+          userId: row.user_id,
+          title: row.title,
+          type: row.type,
+          thumbnailUrl: row.thumbnail_url || undefined,
+          storagePath: row.storage_path || undefined,
+          sizeMB: Number(row.size_mb || 0),
+          isDraft: Boolean(row.is_draft),
+          isTemplate: Boolean(row.is_template),
+          createdAt: row.created_at,
+          updatedAt: row.updated_at,
+          data: row.data || {},
+        })),
+        generationHistory: (histRes.data || []).map((row: any) => ({
+          id: row.id,
+          userId: row.user_id,
+          projectId: row.project_id || undefined,
+          projectName: row.project_name,
+          projectType: row.project_type,
+          toolId: row.tool_id,
+          toolName: row.tool_name,
+          prompt: row.prompt || '',
+          previewUrl: row.preview_url || undefined,
+          outputText: row.output_text || undefined,
+          status: row.status,
+          errorMessage: row.error_message || undefined,
+          usedCredits: Number(row.used_credits || 0),
+          createdAt: row.created_at,
+        })),
+        creditTransactions: (txnRes.data || []).map((row: any) => ({
+          id: row.id,
+          userId: row.user_id,
+          toolName: row.tool_name,
+          amount: Number(row.amount || 0),
+          type: row.type,
+          timestamp: row.created_at,
+          balanceAfter: Number(row.balance_after || 0),
+          description: row.description,
+        })),
+        payments: (payRes.data || []).map((row: any) => ({
+          id: row.id,
+          orderId: row.order_id,
+          receiptId: row.receipt_id,
+          userId: row.user_id,
+          userEmail: row.user_email,
+          planId: row.plan_id,
+          planName: row.plan_name,
+          amountINR: Number(row.amount_inr || 0),
+          paymentMethod: row.payment_method,
+          status: row.status,
+          transactionRef: row.transaction_ref,
+          timestamp: row.created_at,
+          merchantUpiId: row.merchant_upi_id || undefined,
+          notes: row.notes || undefined,
+        })),
+        supportTickets: (tktRes.data || []).map((row: any) => ({
+          id: row.id,
+          userId: row.user_id || undefined,
+          customerName: row.customer_name,
+          customerEmail: row.customer_email,
+          subject: row.subject,
+          message: row.message,
+          status: row.status,
+          priority: row.priority || 'normal',
+          adminReply: row.admin_reply || undefined,
+          createdAt: row.created_at,
+          updatedAt: row.updated_at,
+        })),
+        notifications: (notifRes.data || []).map((row: any) => ({
+          id: row.id,
+          userId: row.user_id,
+          title: row.title,
+          message: row.message,
+          kind: row.kind,
+          isRead: Boolean(row.is_read),
+          createdAt: row.created_at,
+        })),
+        providerUsageLogs: serverState.providerUsageLogs,
+        voiceClones: serverState.voiceClones,
+        errorLogs: serverState.providerUsageLogs.filter((l) => l.status !== 'success'),
+        aiTools: serverState.aiTools,
+        aiProviders: serverState.aiProviders,
+        adminSettings: serverState.adminSettings,
+      });
+    } catch (err) {
+      console.warn('Supabase admin overview fallback to server state:', err);
+    }
+  }
+
+  return res.json({
+    success: true,
+    source: 'server_state',
+    currentAdmin: session ? { email: session.email, role: session.role } : null,
     users: serverState.users,
+    orders: serverState.orders,
+    enquiries: serverState.enquiries,
+    mediaFiles: serverState.mediaFiles,
+    projects: serverState.projects,
     generationHistory: serverState.generationHistory,
     creditTransactions: serverState.creditTransactions,
     payments: serverState.payments,
@@ -2775,7 +3957,7 @@ app.get('/api/admin/overview', requireAdmin, (_req, res) => {
   });
 });
 
-app.patch('/api/admin/customers/:id', requireAdmin, (req, res) => {
+app.patch('/api/admin/customers/:id', requireAdmin, requireRole('super_admin', 'admin'), (req, res) => {
   const { id } = req.params;
   const { status, creditDelta, creditReason } = req.body || {};
   const user = serverState.users.find((u) => u.id === id);
@@ -2787,7 +3969,7 @@ app.patch('/api/admin/customers/:id', requireAdmin, (req, res) => {
     user.status = status;
   }
 
-  if (typeof creditDelta === 'number' && creditDelta !== 0) {
+  if (typeof creditDelta === 'number' && Number.isFinite(creditDelta) && creditDelta !== 0) {
     user.aiCreditsBalance = Math.max(0, user.aiCreditsBalance + creditDelta);
     serverState.creditTransactions.unshift({
       id: `tx_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -2805,7 +3987,7 @@ app.patch('/api/admin/customers/:id', requireAdmin, (req, res) => {
   return res.json({ success: true, user });
 });
 
-app.put('/api/admin/tools', requireAdmin, (req, res) => {
+app.put('/api/admin/tools', requireAdmin, requireRole('super_admin', 'admin'), (req, res) => {
   const { tools } = req.body || {};
   if (!Array.isArray(tools)) {
     return res.status(400).json({ success: false, error: 'tools array required.' });
@@ -2815,11 +3997,11 @@ app.put('/api/admin/tools', requireAdmin, (req, res) => {
   return res.json({ success: true, tools: serverState.aiTools });
 });
 
-app.get('/api/admin/providers', requireAdmin, (_req, res) => {
+app.get('/api/admin/providers', requireAdmin, requireRole('super_admin', 'admin'), (_req, res) => {
   return res.json({ success: true, providers: serverState.aiProviders });
 });
 
-app.post('/api/admin/providers/test', requireAdmin, async (req, res) => {
+app.post('/api/admin/providers/test', requireAdmin, requireRole('super_admin', 'admin'), async (req, res) => {
   const { providerId } = req.body || {};
   const ai = getAiClient();
   const elevenKey = getElevenLabsApiKey();
@@ -2872,14 +4054,24 @@ app.post('/api/admin/providers/test', requireAdmin, async (req, res) => {
   return res.json({ success: true, providers: serverState.aiProviders });
 });
 
-app.put('/api/admin/settings', requireAdmin, (req, res) => {
-  const updates = req.body || {};
-  serverState.adminSettings = { ...serverState.adminSettings, ...updates };
+app.put('/api/admin/settings', requireAdmin, requireRole('admin', 'super_admin'), (req, res) => {
+  const body = req.body || {};
+  const allowedUpdates: Partial<ServerState['adminSettings']> = {};
+  if (typeof body.businessName === 'string') allowedUpdates.businessName = body.businessName.trim();
+  if (typeof body.supportPhone === 'string') allowedUpdates.supportPhone = body.supportPhone.trim();
+  if (typeof body.merchantUpiId === 'string') allowedUpdates.merchantUpiId = body.merchantUpiId.trim();
+  if (typeof body.merchantName === 'string') allowedUpdates.merchantName = body.merchantName.trim();
+  if (typeof body.razorpayKeyId === 'string') allowedUpdates.razorpayKeyId = body.razorpayKeyId.trim();
+  if (typeof body.testMode === 'boolean') allowedUpdates.testMode = body.testMode;
+  if (typeof body.announcementBanner === 'string') {
+    allowedUpdates.announcementBanner = body.announcementBanner.trim();
+  }
+  serverState.adminSettings = { ...serverState.adminSettings, ...allowedUpdates };
   persistServerState();
   return res.json({ success: true, adminSettings: serverState.adminSettings });
 });
 
-app.post('/api/admin/notifications', requireAdmin, (req, res) => {
+app.post('/api/admin/notifications', requireAdmin, requireRole('super_admin', 'admin'), (req, res) => {
   const { title, message, kind = 'announcement', userId = null } = req.body || {};
   if (!title || !message) {
     return res.status(400).json({ success: false, error: 'Title and message are required.' });
@@ -2898,18 +4090,163 @@ app.post('/api/admin/notifications', requireAdmin, (req, res) => {
   return res.json({ success: true, notification: item });
 });
 
-app.patch('/api/admin/tickets/:id', requireAdmin, (req, res) => {
+app.patch('/api/admin/tickets/:id', requireAdmin, requireRole('super_admin', 'admin'), (req, res) => {
   const { id } = req.params;
   const { status, adminReply } = req.body || {};
   const ticket = serverState.supportTickets.find((t) => t.id === id);
   if (!ticket) {
     return res.status(404).json({ success: false, error: 'Ticket not found.' });
   }
-  if (status) ticket.status = status;
+  if (status === 'open' || status === 'in_progress' || status === 'resolved') {
+    ticket.status = status;
+  }
   if (typeof adminReply === 'string') ticket.adminReply = adminReply;
   ticket.updatedAt = new Date().toISOString();
   persistServerState();
   return res.json({ success: true, ticket });
+});
+
+app.patch('/api/admin/orders/:id', requireAdmin, requireRole('super_admin', 'admin'), async (req, res) => {
+  const { id } = req.params;
+  const { status, notes } = req.body || {};
+  const allowedStatuses = ['pending', 'processing', 'completed', 'cancelled', 'refunded'];
+  if (!allowedStatuses.includes(status)) {
+    return res.status(400).json({ success: false, error: 'Invalid order status.' });
+  }
+
+  const supa = getSupabaseAdmin();
+  if (supa && UUID_REGEX.test(id)) {
+    const { data, error } = await supa
+      .from('orders')
+      .update({ status, ...(typeof notes === 'string' ? { notes: notes.trim() } : {}) })
+      .eq('id', id)
+      .select()
+      .single();
+    if (error) return res.status(500).json({ success: false, error: error.message });
+    return res.json({ success: true, order: data });
+  }
+
+  const order = serverState.orders.find((o) => o.id === id);
+  if (!order) return res.status(404).json({ success: false, error: 'Order not found.' });
+  order.status = status;
+  if (typeof notes === 'string') order.notes = notes.trim();
+  order.updatedAt = new Date().toISOString();
+  persistServerState();
+  return res.json({ success: true, order });
+});
+
+app.delete('/api/admin/orders/:id', requireAdmin, requireRole('super_admin', 'admin'), async (req, res) => {
+  const { id } = req.params;
+  const supa = getSupabaseAdmin();
+  if (supa && UUID_REGEX.test(id)) {
+    const { error } = await supa.from('orders').delete().eq('id', id);
+    if (error) return res.status(500).json({ success: false, error: error.message });
+  }
+  serverState.orders = serverState.orders.filter((o) => o.id !== id);
+  persistServerState();
+  return res.json({ success: true });
+});
+
+app.patch('/api/admin/enquiries/:id', requireAdmin, requireRole('super_admin', 'admin'), async (req, res) => {
+  const { id } = req.params;
+  const { status, adminNotes } = req.body || {};
+  const allowedStatuses = ['new', 'in_review', 'replied', 'resolved', 'closed'];
+  if (status && !allowedStatuses.includes(status)) {
+    return res.status(400).json({ success: false, error: 'Invalid enquiry status.' });
+  }
+
+  const supa = getSupabaseAdmin();
+  if (supa && UUID_REGEX.test(id)) {
+    const { data, error } = await supa
+      .from('enquiries')
+      .update({
+        ...(status ? { status } : {}),
+        ...(typeof adminNotes === 'string' ? { admin_notes: adminNotes.trim() } : {}),
+      })
+      .eq('id', id)
+      .select()
+      .single();
+    if (error) return res.status(500).json({ success: false, error: error.message });
+    return res.json({ success: true, enquiry: data });
+  }
+
+  const enquiry = serverState.enquiries.find((e) => e.id === id);
+  if (!enquiry) return res.status(404).json({ success: false, error: 'Enquiry not found.' });
+  if (status) enquiry.status = status;
+  if (typeof adminNotes === 'string') enquiry.adminNotes = adminNotes.trim();
+  enquiry.updatedAt = new Date().toISOString();
+  persistServerState();
+  return res.json({ success: true, enquiry });
+});
+
+app.delete('/api/admin/enquiries/:id', requireAdmin, requireRole('super_admin', 'admin'), async (req, res) => {
+  const { id } = req.params;
+  const supa = getSupabaseAdmin();
+  if (supa && UUID_REGEX.test(id)) {
+    const { error } = await supa.from('enquiries').delete().eq('id', id);
+    if (error) return res.status(500).json({ success: false, error: error.message });
+  }
+  serverState.enquiries = serverState.enquiries.filter((e) => e.id !== id);
+  persistServerState();
+  return res.json({ success: true });
+});
+
+app.delete('/api/admin/projects/:id', requireAdmin, requireRole('super_admin', 'admin'), async (req, res) => {
+  const { id } = req.params;
+  const supa = getSupabaseAdmin();
+  if (supa && UUID_REGEX.test(id)) {
+    const { error } = await supa.from('projects').delete().eq('id', id);
+    if (error) return res.status(500).json({ success: false, error: error.message });
+  }
+  serverState.projects = serverState.projects.filter((p) => p.id !== id);
+  persistServerState();
+  return res.json({ success: true });
+});
+
+app.delete('/api/admin/media/:id', requireAdmin, requireRole('super_admin', 'admin'), async (req, res) => {
+  const { id } = req.params;
+  const supa = getSupabaseAdmin();
+  if (supa && UUID_REGEX.test(id)) {
+    const { data: row } = await supa
+      .from('media_files')
+      .select('storage_bucket, storage_path')
+      .eq('id', id)
+      .maybeSingle();
+    if (row?.storage_path) {
+      await supa.storage.from(row.storage_bucket || 'vizora-media').remove([row.storage_path]).catch(() => {});
+    }
+    const { error } = await supa.from('media_files').delete().eq('id', id);
+    if (error) return res.status(500).json({ success: false, error: error.message });
+  }
+  serverState.mediaFiles = serverState.mediaFiles.filter((m) => m.id !== id);
+  persistServerState();
+  return res.json({ success: true });
+});
+
+app.get('/api/admin/sql-scripts', requireAdmin, requireRole('admin', 'super_admin'), (_req, res) => {
+  const migrationsDir = path.resolve(__dirname, 'supabase', 'migrations');
+  const readSql = (filename: string): string => {
+    try {
+      const target = path.join(migrationsDir, filename);
+      if (fs.existsSync(target)) {
+        return fs.readFileSync(target, 'utf-8');
+      }
+    } catch {
+      // ignore missing file
+    }
+    return `-- ${filename} not found`;
+  };
+
+  return res.json({
+    success: true,
+    scripts: {
+      schema001: readSql('001_vizora_schema.sql'),
+      schema002: readSql('002_creative_studios.sql'),
+      admin003: readSql('003_admin_sql.sql'),
+      schema004: readSql('004_orders_enquiries_media.sql'),
+      schema005: readSql('005_admin_auth_rbac.sql'),
+    },
+  });
 });
 
 // ==========================================

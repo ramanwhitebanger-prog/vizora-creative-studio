@@ -853,10 +853,12 @@ export const DEFAULT_TEMPLATES: SavedTemplate[] = [
 ];
 
 export const SUPABASE_SQL_SCHEMA = `-- ============================================================================
--- VIZORA CREATIVE AI STUDIO - COMPLETE SUPABASE SCHEMA (001 + 002)
+-- VIZORA CREATIVE STUDIO - COMPLETE SUPABASE SCHEMA (001 + 002 + 003 + 004)
 -- Execute in Supabase Dashboard > SQL Editor:
 --   1. /supabase/migrations/001_vizora_schema.sql
 --   2. /supabase/migrations/002_creative_studios.sql
+--   3. /supabase/migrations/003_admin_sql.sql
+--   4. /supabase/migrations/004_orders_enquiries_media.sql
 -- ============================================================================
 
 CREATE EXTENSION IF NOT EXISTS "pgcrypto";
@@ -869,4 +871,7 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 -- Migration 002 (Creative Studios): design_projects, video_projects,
 --   audio_projects, media_library, design_templates, generated_audio,
 --   generated_videos, export_history, provider_usage_logs, user_credits view.
+
+-- Migration 004 (Orders, Enquiries & Storage): orders, enquiries, media_files,
+--   users view, verified RLS & vizora-media Storage bucket policies.
 `;

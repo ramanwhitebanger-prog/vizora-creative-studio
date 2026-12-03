@@ -37,6 +37,11 @@ import {
   Plus,
   Trash2,
   Activity,
+  Terminal,
+  Play,
+  ExternalLink,
+  Package,
+  Mail,
 } from 'lucide-react';
 import {
   AIProviderConfig,
@@ -44,8 +49,15 @@ import {
   CreditTransaction,
   DesignTemplate,
   DesignTemplateCategory,
+  EnquiryRecord,
+  EnquiryStatus,
   GenerationHistoryItem,
+  MediaFileRecord,
+  OrderRecord,
+  OrderStatus,
+  PaymentTransaction,
   PlanId,
+  Project,
   ProviderUsageLog,
   SupabaseConnectionTestResult,
   SupportTicket,
@@ -65,15 +77,28 @@ import {
 } from '../../lib/store';
 import {
   clearSupabaseConfig,
+  getSupabaseClient,
   getSupabaseConfig,
   saveSupabaseConfig,
   testSupabaseConnection,
 } from '../../lib/supabaseClient';
+import {
+  deleteEnquiryInSupabase,
+  deleteMediaFileFromSupabase,
+  deleteOrderInSupabase,
+  deleteProjectFromSupabase,
+  fetchAdminDashboardFromSupabase,
+  updateEnquiryInSupabase,
+  updateOrderInSupabase,
+} from '../../lib/supabaseData';
 import { safeFetchJson } from '../../lib/http';
+import { AdminLoginPage } from './AdminLoginPage';
 
 type AdminSection =
   | 'overview'
   | 'customers'
+  | 'orders'
+  | 'enquiries'
   | 'ai-tools'
   | 'video-tools'
   | 'image-tools'
@@ -88,25 +113,21 @@ type AdminSection =
   | 'subscriptions'
   | 'ai-providers'
   | 'supabase'
+  | 'sql-editor'
   | 'website'
   | 'tickets'
   | 'analytics';
 
 interface AdminPanelProps {
   onNavigate?: (tab: string) => void;
+  onRequireLogin?: () => void;
 }
 
-export const AdminPanel: React.FC<AdminPanelProps> = ({ onNavigate }) => {
-  const { plans, adminSettings, aiTools, store } = useVizoraStore();
+export const AdminPanel: React.FC<AdminPanelProps> = ({ onNavigate, onRequireLogin }) => {
+  const { storeTick, plans, adminSettings, aiTools, store } = useVizoraStore();
 
-  // Auth state
+  // Auth state (verified in-memory Bearer token synced with App route guard)
   const [adminToken, setLocalToken] = useState<string | null>(() => getAdminAuthToken());
-  const [authStatusLoading, setAuthStatusLoading] = useState<boolean>(!getAdminAuthToken());
-  const [adminInitialized, setAdminInitialized] = useState<boolean>(true);
-  const [passcodeInput, setPasscodeInput] = useState('');
-  const [passcodeConfirm, setPasscodeConfirm] = useState('');
-  const [authError, setAuthError] = useState<string | null>(null);
-  const [authSubmitting, setAuthSubmitting] = useState(false);
 
   // Navigation & UI
   const [section, setSection] = useState<AdminSection>('overview');
@@ -115,6 +136,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onNavigate }) => {
 
   // Server-synced overview datasets
   const [serverUsers, setServerUsers] = useState<User[]>([]);
+  const [serverOrders, setServerOrders] = useState<OrderRecord[]>([]);
+  const [serverEnquiries, setServerEnquiries] = useState<EnquiryRecord[]>([]);
+  const [serverPayments, setServerPayments] = useState<PaymentTransaction[]>([]);
+  const [serverProjects, setServerProjects] = useState<Project[]>([]);
+  const [serverMediaFiles, setServerMediaFiles] = useState<MediaFileRecord[]>([]);
   const [serverHistory, setServerHistory] = useState<GenerationHistoryItem[]>([]);
   const [serverTxns, setServerTxns] = useState<CreditTransaction[]>([]);
   const [serverTickets, setServerTickets] = useState<SupportTicket[]>([]);
@@ -124,6 +150,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onNavigate }) => {
   const [providers, setProviders] = useState<AIProviderConfig[]>(INITIAL_AI_PROVIDERS);
   const [editableTools, setEditableTools] = useState<AIToolSetting[]>(aiTools);
   const [testingProviders, setTestingProviders] = useState(false);
+
+  // Orders & Enquiries filters/notes
+  const [orderSearch, setOrderSearch] = useState('');
+  const [orderStatusFilter, setOrderStatusFilter] = useState<string>('all');
+  const [enquirySearch, setEnquirySearch] = useState('');
+  const [enquiryStatusFilter, setEnquiryStatusFilter] = useState<string>('all');
+  const [enquiryNotesDraft, setEnquiryNotesDraft] = useState<Record<string, string>>({});
 
   // Design Templates manager state
   const [designTemplates, setDesignTemplates] = useState<DesignTemplate[]>(() =>
@@ -179,6 +212,37 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onNavigate }) => {
   const [supaTesting, setSupaTesting] = useState(false);
   const [copiedSql, setCopiedSql] = useState(false);
 
+  // SQL Editor & Admin SQL Toolkit
+  const [sqlScripts, setSqlScripts] = useState<{
+    schema001: string;
+    schema002: string;
+    admin003: string;
+    schema004?: string;
+    schema005?: string;
+  } | null>(null);
+  const [sqlEditorTab, setSqlEditorTab] = useState<
+    'admin_promote' | 'admin_credits' | 'admin_audit' | 'schema001' | 'schema002' | 'admin003' | 'schema004' | 'schema005'
+  >('admin_promote');
+  const [sqlTargetEmail, setSqlTargetEmail] = useState('ramanwhitebanger@gmail.com');
+  const [sqlTargetRole, setSqlTargetRole] = useState<'super_admin' | 'admin' | 'customer'>('super_admin');
+  const [sqlCreditDelta, setSqlCreditDelta] = useState(100);
+  const [sqlEditorText, setSqlEditorText] = useState(() => `-- Promote an existing registered Supabase user to super_admin
+INSERT INTO public.user_roles (user_id, role)
+SELECT id, 'super_admin'
+FROM public.profiles
+WHERE lower(email) = lower('ramanwhitebanger@gmail.com')
+ON CONFLICT (user_id) DO UPDATE
+SET role = EXCLUDED.role,
+    updated_at = NOW();
+
+-- Verify assigned role
+SELECT p.id, p.name, p.email, ur.role, ur.updated_at
+FROM public.profiles p
+JOIN public.user_roles ur ON ur.user_id = p.id
+WHERE lower(p.email) = lower('ramanwhitebanger@gmail.com');`);
+  const [sqlPreviewRows, setSqlPreviewRows] = useState<Array<Record<string, unknown>> | null>(null);
+  const [sqlPreviewNote, setSqlPreviewNote] = useState<string | null>(null);
+
   // Ticket replies
   const [ticketReplies, setTicketReplies] = useState<Record<string, string>>({});
 
@@ -191,30 +255,32 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onNavigate }) => {
     setEditableTools(aiTools);
   }, [aiTools]);
 
-  // Check Admin Auth status on mount
+  // Keep local adminToken synced if cleared by App / Supabase sign-out
   useEffect(() => {
-    if (adminToken) {
-      setAuthStatusLoading(false);
-      return;
-    }
-    safeFetchJson('/api/admin/auth/status')
-      .then(({ ok, data }) => {
-        setAdminInitialized(ok && data ? Boolean(data.initialized) : true);
-      })
-      .finally(() => setAuthStatusLoading(false));
-  }, [adminToken]);
+    const syncToken = () => {
+      setLocalToken(getAdminAuthToken());
+    };
+    window.addEventListener('vizora_store_update', syncToken);
+    return () => window.removeEventListener('vizora_store_update', syncToken);
+  }, []);
 
   const fetchAdminOverview = useCallback(async (token: string) => {
     const { ok, status, data } = await safeFetchJson('/api/admin/overview', {
       headers: { Authorization: `Bearer ${token}` },
     });
-    if (status === 401) {
+    if (status === 401 || status === 403) {
       setAdminAuthToken(null);
       setLocalToken(null);
+      onRequireLogin?.();
       return;
     }
     if (ok && data?.success) {
       if (Array.isArray(data.users)) setServerUsers(data.users);
+      if (Array.isArray(data.orders)) setServerOrders(data.orders);
+      if (Array.isArray(data.enquiries)) setServerEnquiries(data.enquiries);
+      if (Array.isArray(data.payments)) setServerPayments(data.payments);
+      if (Array.isArray(data.projects)) setServerProjects(data.projects);
+      if (Array.isArray(data.mediaFiles)) setServerMediaFiles(data.mediaFiles);
       if (Array.isArray(data.generationHistory)) setServerHistory(data.generationHistory);
       if (Array.isArray(data.creditTransactions)) setServerTxns(data.creditTransactions);
       if (Array.isArray(data.supportTickets)) setServerTickets(data.supportTickets);
@@ -226,8 +292,28 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onNavigate }) => {
         setEditableTools(data.aiTools);
         store.saveAITools(data.aiTools);
       }
+
+      if (data.source !== 'supabase') {
+        const supaDirect = await fetchAdminDashboardFromSupabase();
+        if (supaDirect) {
+          if (supaDirect.users.length > 0) setServerUsers(supaDirect.users);
+          setServerOrders(supaDirect.orders);
+          setServerEnquiries(supaDirect.enquiries);
+          setServerPayments(supaDirect.payments);
+          setServerProjects(supaDirect.projects);
+          setServerMediaFiles(supaDirect.mediaFiles);
+          if (supaDirect.history.length > 0) setServerHistory(supaDirect.history);
+          if (supaDirect.tickets.length > 0) setServerTickets(supaDirect.tickets);
+        }
+      }
     }
-  }, [store]);
+    const sqlRes = await safeFetchJson('/api/admin/sql-scripts', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (sqlRes.ok && sqlRes.data?.scripts) {
+      setSqlScripts(sqlRes.data.scripts);
+    }
+  }, [onRequireLogin, store]);
 
   useEffect(() => {
     if (adminToken) {
@@ -244,10 +330,52 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onNavigate }) => {
       map.set(u.id, { ...(existing || ({} as User)), ...u });
     }
     return Array.from(map.values());
-  }, [serverUsers, store]);
+  }, [serverUsers, store, storeTick]);
 
-  const allProjects = store.getProjects(undefined, true);
-  const allPayments = store.getAllPayments();
+  const allProjects = useMemo(() => {
+    const map = new Map<string, Project>();
+    for (const p of store.getProjects(undefined, true)) map.set(p.id, p);
+    for (const p of serverProjects) map.set(p.id, p);
+    return Array.from(map.values()).sort(
+      (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+    );
+  }, [serverProjects, store, storeTick]);
+
+  const allPayments = useMemo(() => {
+    const map = new Map<string, PaymentTransaction>();
+    for (const p of store.getAllPayments()) map.set(p.id, p);
+    for (const p of serverPayments) map.set(p.id, p);
+    return Array.from(map.values()).sort(
+      (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+    );
+  }, [serverPayments, store, storeTick]);
+
+  const mergedOrders = useMemo(() => {
+    const map = new Map<string, OrderRecord>();
+    for (const o of store.getOrders(true)) map.set(o.id, o);
+    for (const o of serverOrders) map.set(o.id, o);
+    return Array.from(map.values()).sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
+  }, [serverOrders, store, storeTick]);
+
+  const mergedEnquiries = useMemo(() => {
+    const map = new Map<string, EnquiryRecord>();
+    for (const e of store.getEnquiries(true)) map.set(e.id, e);
+    for (const e of serverEnquiries) map.set(e.id, e);
+    return Array.from(map.values()).sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
+  }, [serverEnquiries, store, storeTick]);
+
+  const mergedMediaFiles = useMemo(() => {
+    const map = new Map<string, MediaFileRecord>();
+    for (const m of store.getMediaFiles(true)) map.set(m.id, m);
+    for (const m of serverMediaFiles) map.set(m.id, m);
+    return Array.from(map.values()).sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
+  }, [serverMediaFiles, store, storeTick]);
 
   const mergedHistory = useMemo(() => {
     const map = new Map<string, GenerationHistoryItem>();
@@ -256,7 +384,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onNavigate }) => {
     return Array.from(map.values()).sort(
       (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
     );
-  }, [serverHistory, store]);
+  }, [serverHistory, store, storeTick]);
 
   const mergedTxns = useMemo(() => {
     const map = new Map<string, CreditTransaction>();
@@ -265,7 +393,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onNavigate }) => {
     return Array.from(map.values()).sort(
       (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
     );
-  }, [serverTxns, store]);
+  }, [serverTxns, store, storeTick]);
 
   const mergedTickets = useMemo(() => {
     const map = new Map<string, SupportTicket>();
@@ -274,47 +402,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onNavigate }) => {
     return Array.from(map.values()).sort(
       (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
     );
-  }, [serverTickets, store]);
+  }, [serverTickets, store, storeTick]);
 
   useEffect(() => {
     if (!quickCreditUserId && mergedUsers.length > 0) {
       setQuickCreditUserId(mergedUsers[0].id);
     }
   }, [mergedUsers, quickCreditUserId]);
-
-  // Auth handlers
-  const handleAdminAuthSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setAuthError(null);
-
-    if (!adminInitialized && passcodeInput !== passcodeConfirm) {
-      setAuthError('Passcodes do not match.');
-      return;
-    }
-
-    setAuthSubmitting(true);
-    try {
-      const endpoint = adminInitialized ? '/api/admin/auth/login' : '/api/admin/auth/setup';
-      const { ok, data, error } = await safeFetchJson(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ passcode: passcodeInput }),
-      });
-      if (!ok || !data?.success || !data?.token) {
-        setAuthError(data?.error || error || 'Authentication failed.');
-        return;
-      }
-      setAdminAuthToken(data.token);
-      setLocalToken(data.token);
-      setPasscodeInput('');
-      setPasscodeConfirm('');
-      setAdminInitialized(true);
-    } catch {
-      setAuthError('Unable to reach authentication server.');
-    } finally {
-      setAuthSubmitting(false);
-    }
-  };
 
   const handleAdminLogout = async () => {
     if (adminToken) {
@@ -323,9 +417,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onNavigate }) => {
         headers: { Authorization: `Bearer ${adminToken}` },
       }).catch(() => {});
     }
+    const supa = getSupabaseClient();
+    if (supa) {
+      await supa.auth.signOut().catch(() => {});
+    }
     setAdminAuthToken(null);
     setLocalToken(null);
-    onNavigate?.('home');
+    if (onRequireLogin) {
+      onRequireLogin();
+    } else {
+      onNavigate?.('admin-login');
+    }
   };
 
   // Customer mutations
@@ -509,107 +611,112 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onNavigate }) => {
     .filter((t) => t.type === 'refund')
     .reduce((acc, t) => acc + t.amount, 0);
 
+  // Order / Enquiry / Project / Media management handlers
+  const handleUpdateOrderStatus = async (order: OrderRecord, status: OrderStatus) => {
+    store.updateOrderStatus(order.id, status);
+    await updateOrderInSupabase(order.id, status).catch(() => {});
+    if (adminToken) {
+      const { ok, data, error } = await safeFetchJson(`/api/admin/orders/${order.id}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ status }),
+      });
+      if (!ok && data?.error) {
+        showToast(data.error || error || 'Order update warning.', 'error');
+      } else {
+        await fetchAdminOverview(adminToken);
+      }
+    }
+    showToast(`Order ${order.orderNumber} updated to ${status}.`);
+  };
+
+  const handleDeleteOrder = async (order: OrderRecord) => {
+    store.deleteOrder(order.id);
+    await deleteOrderInSupabase(order.id).catch(() => {});
+    if (adminToken) {
+      await fetch(`/api/admin/orders/${order.id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${adminToken}` },
+      }).catch(() => {});
+      await fetchAdminOverview(adminToken);
+    }
+    showToast(`Order ${order.orderNumber} deleted.`);
+  };
+
+  const handleUpdateEnquiry = async (enq: EnquiryRecord, status: EnquiryStatus) => {
+    const notes = enquiryNotesDraft[enq.id] ?? enq.adminNotes ?? '';
+    store.updateEnquiryStatus(enq.id, status, notes);
+    await updateEnquiryInSupabase(enq.id, status, notes).catch(() => {});
+    if (adminToken) {
+      await fetch(`/api/admin/enquiries/${enq.id}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ status, adminNotes: notes }),
+      }).catch(() => {});
+      await fetchAdminOverview(adminToken);
+    }
+    showToast(`Enquiry ${enq.enquiryCode} marked ${status.replace('_', ' ')}.`);
+  };
+
+  const handleDeleteEnquiry = async (enq: EnquiryRecord) => {
+    store.deleteEnquiry(enq.id);
+    await deleteEnquiryInSupabase(enq.id).catch(() => {});
+    if (adminToken) {
+      await fetch(`/api/admin/enquiries/${enq.id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${adminToken}` },
+      }).catch(() => {});
+      await fetchAdminOverview(adminToken);
+    }
+    showToast(`Enquiry ${enq.enquiryCode} deleted.`);
+  };
+
+  const handleAdminDeleteProject = async (project: Project) => {
+    store.deleteProject(project.id);
+    await deleteProjectFromSupabase(project.id).catch(() => {});
+    if (adminToken) {
+      await fetch(`/api/admin/projects/${project.id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${adminToken}` },
+      }).catch(() => {});
+      await fetchAdminOverview(adminToken);
+    }
+    showToast(`Project "${project.title}" deleted.`);
+  };
+
+  const handleAdminDeleteMedia = async (mf: MediaFileRecord) => {
+    store.deleteMediaFile(mf.id, mf.storagePath, mf.storageBucket);
+    await deleteMediaFileFromSupabase(mf.id, mf.storagePath, mf.storageBucket).catch(() => {});
+    if (adminToken) {
+      await fetch(`/api/admin/media/${mf.id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${adminToken}` },
+      }).catch(() => {});
+      await fetchAdminOverview(adminToken);
+    }
+    showToast(`Media file "${mf.fileName}" deleted.`);
+  };
+
   // ==================== ADMIN AUTH GATE ====================
   if (!adminToken) {
     return (
-      <div className="bg-slate-950 min-h-screen flex items-center justify-center p-4">
-        <div className="max-w-md w-full bg-slate-900 border border-slate-800 rounded-2xl p-6 sm:p-8 space-y-6 text-slate-100">
-          <div className="bg-white rounded-xl px-4 py-2.5 flex items-center justify-center border border-[#4A6424]/30">
-            <img
-              src={VIZORA_LOGO_URL}
-              alt="Vizora Creative Studio"
-              className="h-11 w-auto object-contain"
-            />
-          </div>
-          <div className="flex items-center gap-3">
-            <div className="w-11 h-11 rounded-xl bg-purple-600 flex items-center justify-center text-white shrink-0">
-              <Lock className="w-5 h-5" />
-            </div>
-            <div>
-              <h1 className="text-lg font-black font-['Space_Grotesk'] text-white">
-                {adminInitialized ? 'Admin Console Authentication' : 'Set Master Admin Password'}
-              </h1>
-              <p className="text-xs text-slate-400">
-                Server-verified access for Vizora Creative Studio
-              </p>
-            </div>
-          </div>
-
-          {authStatusLoading ? (
-            <div className="py-8 text-center text-xs text-slate-400 flex items-center justify-center gap-2">
-              <RefreshCw className="w-4 h-4 animate-spin" />
-              Checking admin security status...
-            </div>
-          ) : (
-            <form onSubmit={handleAdminAuthSubmit} className="space-y-4 text-xs">
-              {authError && (
-                <div className="p-3 rounded-xl bg-rose-950/60 border border-rose-800 text-rose-200 flex items-start gap-2">
-                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
-                  <span>{authError}</span>
-                </div>
-              )}
-
-              {!adminInitialized && (
-                <div className="p-3 rounded-xl bg-blue-950/60 border border-blue-800 text-blue-200">
-                  First-run setup: Create a master administrator password (min. 6 characters) or set{' '}
-                  <code className="font-mono">ADMIN_PASSCODE</code> in environment secrets.
-                </div>
-              )}
-
-              <div>
-                <label className="block font-bold text-slate-300 mb-1.5">
-                  {adminInitialized ? 'Admin Passcode' : 'New Master Admin Passcode'}
-                </label>
-                <div className="relative">
-                  <KeyRound className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="password"
-                    required
-                    minLength={6}
-                    value={passcodeInput}
-                    onChange={(e) => setPasscodeInput(e.target.value)}
-                    placeholder="Enter administrator passcode"
-                    className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white focus:outline-none focus:ring-2 focus:ring-purple-500"
-                  />
-                </div>
-              </div>
-
-              {!adminInitialized && (
-                <div>
-                  <label className="block font-bold text-slate-300 mb-1.5">
-                    Confirm Admin Passcode
-                  </label>
-                  <input
-                    type="password"
-                    required
-                    minLength={6}
-                    value={passcodeConfirm}
-                    onChange={(e) => setPasscodeConfirm(e.target.value)}
-                    placeholder="Re-enter passcode"
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white focus:outline-none focus:ring-2 focus:ring-purple-500"
-                  />
-                </div>
-              )}
-
-              <button
-                type="submit"
-                disabled={authSubmitting}
-                className="w-full py-2.5 rounded-xl bg-purple-600 hover:bg-purple-500 text-white font-bold transition-colors"
-              >
-                {authSubmitting
-                  ? 'Verifying...'
-                  : adminInitialized
-                  ? 'Unlock Admin Console'
-                  : 'Save Password & Enter Console'}
-              </button>
-            </form>
-          )}
-        </div>
-      </div>
+      <AdminLoginPage
+        onLoginSuccess={() => {
+          setLocalToken(getAdminAuthToken());
+          window.history.replaceState({}, '', '/admin/dashboard');
+        }}
+        onBackHome={() => onNavigate?.('home')}
+      />
     );
   }
 
-  // ==================== 18-ITEM SIDEBAR DEFINITIONS ====================
+  // ==================== SIDEBAR DEFINITIONS ====================
   const sidebarItems: Array<{
     id: AdminSection | 'logout';
     label: string;
@@ -618,6 +725,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onNavigate }) => {
   }> = [
     { id: 'overview', label: 'Dashboard Overview', icon: ShieldAlert },
     { id: 'customers', label: 'Manage Customers', icon: Users, badge: mergedUsers.length },
+    { id: 'orders', label: 'Manage Orders', icon: Package, badge: mergedOrders.length },
+    { id: 'enquiries', label: 'Customer Enquiries', icon: Mail, badge: mergedEnquiries.length },
     { id: 'ai-tools', label: 'Manage AI Tools', icon: Wand2, badge: editableTools.length },
     { id: 'video-tools', label: 'Manage Video Tools', icon: Video },
     { id: 'image-tools', label: 'Manage Image Tools', icon: ImageIcon },
@@ -625,13 +734,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onNavigate }) => {
     { id: 'content-tools', label: 'Manage Content Tools', icon: FileText },
     { id: 'design-templates', label: 'Design Templates', icon: LayoutTemplate, badge: designTemplates.length },
     { id: 'studios', label: 'Studio Modules', icon: ToggleRight },
-    { id: 'projects', label: 'Customer Projects', icon: FolderOpen, badge: allProjects.length },
+    { id: 'projects', label: 'Projects & Media', icon: FolderOpen, badge: allProjects.length },
     { id: 'history', label: 'Generation History', icon: History, badge: mergedHistory.length },
     { id: 'credits', label: 'Credit Management', icon: Coins },
     { id: 'payments', label: 'Payment Management', icon: CreditCard },
     { id: 'subscriptions', label: 'Subscription Management', icon: Tag },
     { id: 'ai-providers', label: 'AI API Configuration', icon: Cpu },
     { id: 'supabase', label: 'Supabase Configuration', icon: Database },
+    { id: 'sql-editor', label: 'SQL Editor & Admin SQL', icon: Terminal },
     { id: 'website', label: 'Website Settings', icon: Globe },
     { id: 'tickets', label: 'Support Tickets', icon: MessageSquare, badge: mergedTickets.length },
     { id: 'analytics', label: 'Analytics', icon: BarChart3 },
@@ -834,10 +944,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onNavigate }) => {
             {/* 1. OVERVIEW */}
             {section === 'overview' && (
               <div className="space-y-6">
-                <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
-                  <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4">
+                  <button
+                    type="button"
+                    onClick={() => setSection('customers')}
+                    className="text-left bg-slate-900 hover:border-purple-500/60 border border-slate-800 rounded-2xl p-5 transition-colors"
+                  >
                     <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider block">
-                      Registered Customers
+                      Total Registered Users
                     </span>
                     <p className="text-2xl font-black text-white tabular-nums mt-1">
                       {mergedUsers.length}
@@ -845,9 +959,47 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onNavigate }) => {
                     <p className="text-xs text-purple-400 mt-1 tabular-nums">
                       {mergedUsers.length - premiumUsers} Free • {premiumUsers} Pro
                     </p>
-                  </div>
+                  </button>
 
-                  <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5">
+                  <button
+                    type="button"
+                    onClick={() => setSection('orders')}
+                    className="text-left bg-slate-900 hover:border-purple-500/60 border border-slate-800 rounded-2xl p-5 transition-colors"
+                  >
+                    <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider block">
+                      Total Orders
+                    </span>
+                    <p className="text-2xl font-black text-blue-400 tabular-nums mt-1">
+                      {mergedOrders.length}
+                    </p>
+                    <p className="text-xs text-slate-400 mt-1 tabular-nums">
+                      {mergedOrders.filter((o) => o.status === 'completed').length} completed •{' '}
+                      {mergedOrders.filter((o) => o.status === 'pending' || o.status === 'processing').length} active
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setSection('enquiries')}
+                    className="text-left bg-slate-900 hover:border-purple-500/60 border border-slate-800 rounded-2xl p-5 transition-colors"
+                  >
+                    <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider block">
+                      Total Enquiries
+                    </span>
+                    <p className="text-2xl font-black text-amber-400 tabular-nums mt-1">
+                      {mergedEnquiries.length}
+                    </p>
+                    <p className="text-xs text-slate-400 mt-1 tabular-nums">
+                      {mergedEnquiries.filter((e) => e.status === 'new').length} new •{' '}
+                      {mergedEnquiries.filter((e) => e.status === 'replied' || e.status === 'resolved').length} handled
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setSection('payments')}
+                    className="text-left bg-slate-900 hover:border-purple-500/60 border border-slate-800 rounded-2xl p-5 transition-colors"
+                  >
                     <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider block">
                       Verified Revenue
                     </span>
@@ -855,23 +1007,31 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onNavigate }) => {
                       ₹{totalRevenueINR}
                     </p>
                     <p className="text-xs text-slate-400 mt-1 tabular-nums">
-                      {allPayments.length} verified orders
+                      {allPayments.length} verified payments
                     </p>
-                  </div>
+                  </button>
 
-                  <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5">
+                  <button
+                    type="button"
+                    onClick={() => setSection('projects')}
+                    className="text-left bg-slate-900 hover:border-purple-500/60 border border-slate-800 rounded-2xl p-5 transition-colors"
+                  >
                     <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider block">
-                      AI Generations
+                      Projects & AI Generations
                     </span>
                     <p className="text-2xl font-black text-white tabular-nums mt-1">
-                      {mergedHistory.length}
+                      {allProjects.length} Projects
                     </p>
                     <p className="text-xs text-amber-400 mt-1 tabular-nums">
-                      {failedGenerations} failed/auto-refunded
+                      {mergedHistory.length} AI runs • {failedGenerations} refunded
                     </p>
-                  </div>
+                  </button>
 
-                  <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5">
+                  <button
+                    type="button"
+                    onClick={() => setSection('tickets')}
+                    className="text-left bg-slate-900 hover:border-purple-500/60 border border-slate-800 rounded-2xl p-5 transition-colors"
+                  >
                     <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider block">
                       Support Queue
                     </span>
@@ -881,7 +1041,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onNavigate }) => {
                     <p className="text-xs text-slate-400 mt-1 tabular-nums">
                       {mergedTickets.length} total tickets
                     </p>
-                  </div>
+                  </button>
                 </div>
 
                 {/* Provider quick health strip */}
@@ -1066,16 +1226,217 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onNavigate }) => {
                           }}
                           className="flex-1 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 text-white font-bold"
                         >
-                          Apply Adjustment
+                          Confirm Credit Update
                         </button>
                         <button
                           onClick={() => setAdjustModalUser(null)}
-                          className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 font-bold"
+                          className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300"
                         >
                           Cancel
                         </button>
                       </div>
                     </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* 2B. MANAGE ORDERS */}
+            {section === 'orders' && (
+              <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-lg font-black text-white font-['Space_Grotesk']">
+                      Manage Customer Orders ({mergedOrders.length})
+                    </h2>
+                    <p className="text-xs text-slate-400">
+                      Review subscription upgrades, credit purchases, and update live order statuses.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <input
+                      type="text"
+                      value={orderSearch}
+                      onChange={(e) => setOrderSearch(e.target.value)}
+                      placeholder="Search order # or email..."
+                      className="px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-white"
+                    />
+                    <select
+                      value={orderStatusFilter}
+                      onChange={(e) => setOrderStatusFilter(e.target.value)}
+                      className="px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-white"
+                    >
+                      <option value="all">All Statuses</option>
+                      <option value="pending">Pending</option>
+                      <option value="processing">Processing</option>
+                      <option value="completed">Completed</option>
+                      <option value="cancelled">Cancelled</option>
+                      <option value="refunded">Refunded</option>
+                    </select>
+                  </div>
+                </div>
+
+                {mergedOrders.length === 0 ? (
+                  <p className="text-xs text-slate-500 py-8 text-center">No customer orders recorded yet.</p>
+                ) : (
+                  <div className="divide-y divide-slate-800 text-xs">
+                    {mergedOrders
+                      .filter((o) => (orderStatusFilter === 'all' ? true : o.status === orderStatusFilter))
+                      .filter(
+                        (o) =>
+                          !orderSearch.trim() ||
+                          o.orderNumber.toLowerCase().includes(orderSearch.toLowerCase()) ||
+                          o.customerEmail.toLowerCase().includes(orderSearch.toLowerCase()) ||
+                          o.serviceName.toLowerCase().includes(orderSearch.toLowerCase())
+                      )
+                      .map((ord) => (
+                        <div
+                          key={ord.id}
+                          className="py-3.5 flex flex-col md:flex-row md:items-center justify-between gap-3"
+                        >
+                          <div className="space-y-1 min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-mono font-bold text-purple-300 bg-purple-950/60 px-2 py-0.5 rounded border border-purple-800">
+                                {ord.orderNumber}
+                              </span>
+                              <span className="font-bold text-white">{ord.serviceName}</span>
+                              <span className="text-emerald-400 font-black tabular-nums">₹{ord.amountINR}</span>
+                            </div>
+                            <p className="text-slate-400">
+                              {ord.customerName} ({ord.customerEmail}) • {ord.paymentMethod.toUpperCase()} •{' '}
+                              {new Date(ord.createdAt).toLocaleString()}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <select
+                              value={ord.status}
+                              onChange={(e) => void handleUpdateOrderStatus(ord, e.target.value as OrderStatus)}
+                              className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white font-semibold"
+                            >
+                              <option value="pending">pending</option>
+                              <option value="processing">processing</option>
+                              <option value="completed">completed</option>
+                              <option value="cancelled">cancelled</option>
+                              <option value="refunded">refunded</option>
+                            </select>
+                            <button
+                              onClick={() => void handleDeleteOrder(ord)}
+                              className="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-950 text-rose-400"
+                              title="Delete order"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* 2C. CUSTOMER ENQUIRIES */}
+            {section === 'enquiries' && (
+              <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-lg font-black text-white font-['Space_Grotesk']">
+                      Contact & Service Enquiries ({mergedEnquiries.length})
+                    </h2>
+                    <p className="text-xs text-slate-400">
+                      Review website contact form enquiries, reply notes, and manage lead status.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <input
+                      type="text"
+                      value={enquirySearch}
+                      onChange={(e) => setEnquirySearch(e.target.value)}
+                      placeholder="Search code, name, email..."
+                      className="px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-white"
+                    />
+                    <select
+                      value={enquiryStatusFilter}
+                      onChange={(e) => setEnquiryStatusFilter(e.target.value)}
+                      className="px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-white"
+                    >
+                      <option value="all">All Statuses</option>
+                      <option value="new">New</option>
+                      <option value="in_review">In Review</option>
+                      <option value="replied">Replied</option>
+                      <option value="resolved">Resolved</option>
+                      <option value="closed">Closed</option>
+                    </select>
+                  </div>
+                </div>
+
+                {mergedEnquiries.length === 0 ? (
+                  <p className="text-xs text-slate-500 py-8 text-center">No customer enquiries submitted yet.</p>
+                ) : (
+                  <div className="space-y-3 text-xs">
+                    {mergedEnquiries
+                      .filter((e) => (enquiryStatusFilter === 'all' ? true : e.status === enquiryStatusFilter))
+                      .filter(
+                        (e) =>
+                          !enquirySearch.trim() ||
+                          e.enquiryCode.toLowerCase().includes(enquirySearch.toLowerCase()) ||
+                          e.name.toLowerCase().includes(enquirySearch.toLowerCase()) ||
+                          e.email.toLowerCase().includes(enquirySearch.toLowerCase())
+                      )
+                      .map((enq) => (
+                        <div key={enq.id} className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-mono font-bold text-blue-300">{enq.enquiryCode}</span>
+                              <span className="font-bold text-white text-sm">{enq.name}</span>
+                              <span className="text-slate-400">
+                                ({enq.email}{enq.phone ? ` • ${enq.phone}` : ''})
+                              </span>
+                            </div>
+                            <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-purple-500/20 text-purple-300">
+                              {enq.status.replace('_', ' ')}
+                            </span>
+                          </div>
+                          <p className="text-slate-300 font-semibold">
+                            {enq.service} — {enq.subject}
+                          </p>
+                          <p className="text-slate-300">{enq.message}</p>
+                          <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                            <input
+                              type="text"
+                              value={enquiryNotesDraft[enq.id] ?? enq.adminNotes ?? ''}
+                              onChange={(e) =>
+                                setEnquiryNotesDraft((prev) => ({ ...prev, [enq.id]: e.target.value }))
+                              }
+                              placeholder="Admin notes / response summary..."
+                              className="flex-1 px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white"
+                            />
+                            <select
+                              value={enq.status}
+                              onChange={(e) => void handleUpdateEnquiry(enq, e.target.value as EnquiryStatus)}
+                              className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white font-semibold"
+                            >
+                              <option value="new">new</option>
+                              <option value="in_review">in_review</option>
+                              <option value="replied">replied</option>
+                              <option value="resolved">resolved</option>
+                              <option value="closed">closed</option>
+                            </select>
+                            <button
+                              onClick={() => void handleUpdateEnquiry(enq, 'replied')}
+                              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold"
+                            >
+                              Save Note
+                            </button>
+                            <button
+                              onClick={() => void handleDeleteEnquiry(enq)}
+                              className="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-950 text-rose-400"
+                              title="Delete enquiry"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
                   </div>
                 )}
               </div>
@@ -1319,33 +1680,87 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onNavigate }) => {
               </div>
             )}
 
-            {/* 8. CUSTOMER PROJECTS */}
+            {/* 8. CUSTOMER PROJECTS & CLOUD MEDIA FILES */}
             {section === 'projects' && (
-              <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
-                <h2 className="text-lg font-black text-white font-['Space_Grotesk']">
-                  Customer Saved Projects ({allProjects.length})
-                </h2>
-                <div className="divide-y divide-slate-800 text-xs">
-                  {allProjects.map((p) => (
-                    <div key={p.id} className="py-3 flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-3 min-w-0">
-                        <img
-                          src={p.thumbnailUrl || ''}
-                          alt={p.title}
-                          className="w-12 h-9 rounded-lg object-cover bg-slate-800 shrink-0"
-                        />
-                        <div className="min-w-0">
-                          <p className="font-bold text-white truncate">{p.title}</p>
-                          <p className="text-slate-400 capitalize tabular-nums">
-                            {p.type} • User {p.userId} • {p.sizeMB} MB
-                          </p>
+              <div className="space-y-6">
+                <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
+                  <h2 className="text-lg font-black text-white font-['Space_Grotesk']">
+                    Customer Saved Projects ({allProjects.length})
+                  </h2>
+                  {allProjects.length === 0 ? (
+                    <p className="text-xs text-slate-500 py-6 text-center">No customer projects found.</p>
+                  ) : (
+                    <div className="divide-y divide-slate-800 text-xs">
+                      {allProjects.map((p) => (
+                        <div key={p.id} className="py-3 flex items-center justify-between gap-3">
+                          <div className="flex items-center gap-3 min-w-0">
+                            <img
+                              src={p.thumbnailUrl || ''}
+                              alt={p.title}
+                              className="w-12 h-9 rounded-lg object-cover bg-slate-800 shrink-0"
+                            />
+                            <div className="min-w-0">
+                              <p className="font-bold text-white truncate">{p.title}</p>
+                              <p className="text-slate-400 capitalize tabular-nums">
+                                {p.type} • User {p.userId} • {p.sizeMB} MB
+                              </p>
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-3 shrink-0">
+                            <span className="text-slate-400 tabular-nums">
+                              {new Date(p.updatedAt).toLocaleDateString()}
+                            </span>
+                            <button
+                              onClick={() => void handleAdminDeleteProject(p)}
+                              className="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-950 text-rose-400"
+                              title="Delete project"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </div>
-                      </div>
-                      <span className="text-slate-400 tabular-nums shrink-0">
-                        {new Date(p.updatedAt).toLocaleDateString()}
-                      </span>
+                      ))}
                     </div>
-                  ))}
+                  )}
+                </div>
+
+                <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
+                  <h3 className="text-sm font-black text-white font-['Space_Grotesk']">
+                    Uploaded Customer Media Files ({mergedMediaFiles.length})
+                  </h3>
+                  {mergedMediaFiles.length === 0 ? (
+                    <p className="text-xs text-slate-500 py-6 text-center">No cloud media files registered yet.</p>
+                  ) : (
+                    <div className="divide-y divide-slate-800 text-xs">
+                      {mergedMediaFiles.map((mf) => (
+                        <div key={mf.id} className="py-3 flex items-center justify-between gap-3">
+                          <div className="min-w-0">
+                            <p className="font-bold text-white truncate">{mf.fileName}</p>
+                            <p className="text-slate-400 tabular-nums">
+                              {mf.fileType.toUpperCase()} • {(mf.fileSizeBytes / (1024 * 1024)).toFixed(2)} MB • User {mf.userId}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <a
+                              href={mf.publicUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold"
+                            >
+                              Open
+                            </a>
+                            <button
+                              onClick={() => void handleAdminDeleteMedia(mf)}
+                              className="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-950 text-rose-400"
+                              title="Delete media file"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </div>
             )}
@@ -1982,16 +2397,27 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onNavigate }) => {
                         PostgreSQL Schema & RLS Setup
                       </h3>
                       <p className="text-xs text-slate-400">
-                        Run <code className="font-mono text-emerald-400">/supabase/migrations/001_vizora_schema.sql</code> in Supabase SQL Editor.
+                        Run <code className="font-mono text-emerald-400">001_vizora_schema.sql</code>,{' '}
+                        <code className="font-mono text-emerald-400">002_creative_studios.sql</code>, and{' '}
+                        <code className="font-mono text-emerald-400">003_admin_sql.sql</code> in Supabase SQL Editor.
                       </p>
                     </div>
-                    <button
-                      onClick={copySqlSchema}
-                      className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5"
-                    >
-                      {copiedSql ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                      Copy Schema Notes
-                    </button>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        onClick={() => setSection('sql-editor')}
+                        className="px-3.5 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 text-white text-xs font-bold flex items-center gap-1.5"
+                      >
+                        <Terminal className="w-3.5 h-3.5" />
+                        Open SQL Editor & Admin SQL
+                      </button>
+                      <button
+                        onClick={copySqlSchema}
+                        className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5"
+                      >
+                        {copiedSql ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                        Copy Summary
+                      </button>
+                    </div>
                   </div>
                   <pre className="p-4 rounded-xl bg-slate-950 border border-slate-800 font-mono text-[11px] text-emerald-300 overflow-x-auto">
                     {SUPABASE_SQL_SCHEMA}
@@ -1999,6 +2425,433 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onNavigate }) => {
                 </div>
               </div>
             )}
+
+            {/* 14B. SQL EDITOR & ADMIN SQL TOOLKIT */}
+            {section === 'sql-editor' && (() => {
+              const cleanEmail = (sqlTargetEmail || 'ramanwhitebanger@gmail.com').replace(/'/g, "''").trim();
+              const buildSqlPreset = (
+                tab: typeof sqlEditorTab,
+                emailVal = cleanEmail,
+                roleVal = sqlTargetRole,
+                deltaVal = sqlCreditDelta
+              ) => {
+                if (tab === 'admin_promote') {
+                  return `-- Promote an existing registered Supabase user to ${roleVal}
+INSERT INTO public.user_roles (user_id, role)
+SELECT id, '${roleVal}'
+FROM public.profiles
+WHERE lower(email) = lower('${emailVal}')
+ON CONFLICT (user_id) DO UPDATE
+SET role = EXCLUDED.role,
+    updated_at = NOW();
+
+-- Verify assigned role
+SELECT p.id, p.name, p.email, ur.role, ur.updated_at
+FROM public.profiles p
+JOIN public.user_roles ur ON ur.user_id = p.id
+WHERE lower(p.email) = lower('${emailVal}');`;
+                }
+                if (tab === 'admin_credits') {
+                  return `-- Grant or deduct AI Credits cleanly with audit ledger entry
+DO $$
+DECLARE
+  v_uid UUID;
+  v_bal INT;
+BEGIN
+  SELECT id INTO v_uid FROM public.profiles WHERE lower(email) = lower('${emailVal}') LIMIT 1;
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'No user profile found for %', '${emailVal}';
+  END IF;
+
+  UPDATE public.credit_wallets
+  SET balance = GREATEST(0, balance + ${deltaVal}),
+      total_earned = CASE WHEN ${deltaVal} > 0 THEN total_earned + ${deltaVal} ELSE total_earned END,
+      updated_at = NOW()
+  WHERE user_id = v_uid
+  RETURNING balance INTO v_bal;
+
+  INSERT INTO public.credit_transactions (user_id, tool_name, amount, type, balance_after, description)
+  VALUES (v_uid, 'Admin SQL Grant', ${deltaVal}, 'admin_adjustment', COALESCE(v_bal, 0), 'Direct Admin SQL wallet update');
+END $$;
+
+SELECT p.email, cw.balance, cw.total_earned, cw.total_spent
+FROM public.profiles p
+JOIN public.credit_wallets cw ON cw.user_id = p.id
+WHERE lower(p.email) = lower('${emailVal}');`;
+                }
+                if (tab === 'admin_audit') {
+                  return `-- Admin Audit: Customers, Roles & Credit Wallets
+SELECT
+  p.id,
+  p.name,
+  p.email,
+  COALESCE(ur.role, 'customer') AS role,
+  p.status,
+  COALESCE(cw.balance, 0) AS ai_credits_balance,
+  p.storage_used_mb,
+  p.created_at
+FROM public.profiles p
+LEFT JOIN public.user_roles ur ON ur.user_id = p.id
+LEFT JOIN public.credit_wallets cw ON cw.user_id = p.id
+ORDER BY p.created_at DESC;
+
+-- Verified Revenue Summary
+SELECT plan_id, plan_name, COUNT(*) AS orders, SUM(amount_inr) AS revenue_inr
+FROM public.payments
+WHERE status = 'verified'
+GROUP BY plan_id, plan_name;`;
+                }
+                if (tab === 'schema001') {
+                  return sqlScripts?.schema001 || '-- Loading 001_vizora_schema.sql from server...';
+                }
+                if (tab === 'schema002') {
+                  return sqlScripts?.schema002 || '-- Loading 002_creative_studios.sql from server...';
+                }
+                if (tab === 'schema004') {
+                  return sqlScripts?.schema004 || '-- Loading 004_orders_enquiries_media.sql from server...';
+                }
+                if (tab === 'schema005') {
+                  return sqlScripts?.schema005 || '-- Loading 005_admin_auth_rbac.sql from server...';
+                }
+                return sqlScripts?.admin003 || '-- Loading 003_admin_sql.sql from server...';
+              };
+
+              const selectSqlPreset = (tab: typeof sqlEditorTab) => {
+                setSqlEditorTab(tab);
+                setSqlEditorText(buildSqlPreset(tab));
+                setSqlPreviewRows(null);
+                setSqlPreviewNote(null);
+              };
+
+              const handleDownloadSql = () => {
+                const filenameMap: Record<typeof sqlEditorTab, string> = {
+                  admin_promote: 'vizora_promote_admin.sql',
+                  admin_credits: 'vizora_admin_credits.sql',
+                  admin_audit: 'vizora_admin_audit.sql',
+                  schema001: '001_vizora_schema.sql',
+                  schema002: '002_creative_studios.sql',
+                  admin003: '003_admin_sql.sql',
+                  schema004: '004_orders_enquiries_media.sql',
+                  schema005: '005_admin_auth_rbac.sql',
+                };
+                const blob = new Blob([sqlEditorText], { type: 'text/sql;charset=utf-8' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = filenameMap[sqlEditorTab];
+                a.click();
+                URL.revokeObjectURL(url);
+                showToast(`Downloaded ${filenameMap[sqlEditorTab]}`);
+              };
+
+              const handleRunSqlPreview = () => {
+                const q = sqlEditorText.toLowerCase();
+                if (q.includes('user_roles') || q.includes('insert into') || q.includes('create table') || q.includes('create or replace')) {
+                  setSqlPreviewRows(null);
+                  setSqlPreviewNote(
+                    'DDL / Privilege SQL (CREATE TABLE, INSERT INTO user_roles, RPCs) must run with owner permissions in Supabase Dashboard > SQL Editor. Click "Copy SQL" or "Open Supabase SQL Editor" above.'
+                  );
+                  return;
+                }
+                if (q.includes('orders')) {
+                  setSqlPreviewNote(`Live In-App Preview: ${mergedOrders.length} customer order rows`);
+                  setSqlPreviewRows(
+                    mergedOrders.slice(0, 25).map((o) => ({
+                      order_number: o.orderNumber,
+                      customer_email: o.customerEmail,
+                      service_name: o.serviceName,
+                      amount_inr: o.amountINR,
+                      status: o.status,
+                      created_at: o.createdAt,
+                    }))
+                  );
+                  return;
+                }
+                if (q.includes('enquiries')) {
+                  setSqlPreviewNote(`Live In-App Preview: ${mergedEnquiries.length} enquiry rows`);
+                  setSqlPreviewRows(
+                    mergedEnquiries.slice(0, 25).map((e) => ({
+                      enquiry_code: e.enquiryCode,
+                      name: e.name,
+                      email: e.email,
+                      phone: e.phone,
+                      service: e.service,
+                      status: e.status,
+                    }))
+                  );
+                  return;
+                }
+                if (q.includes('media_files')) {
+                  setSqlPreviewNote(`Live In-App Preview: ${mergedMediaFiles.length} cloud media files`);
+                  setSqlPreviewRows(
+                    mergedMediaFiles.slice(0, 25).map((m) => ({
+                      file_name: m.fileName,
+                      file_type: m.fileType,
+                      storage_path: m.storagePath,
+                      size_bytes: m.fileSizeBytes,
+                      created_at: m.createdAt,
+                    }))
+                  );
+                  return;
+                }
+                if (q.includes('payments')) {
+                  setSqlPreviewNote(`Live In-App Preview: ${allPayments.length} verified payment rows`);
+                  setSqlPreviewRows(
+                    allPayments.slice(0, 25).map((p) => ({
+                      receipt_id: p.receiptId,
+                      user_email: p.userEmail,
+                      plan: p.planName,
+                      amount_inr: p.amountINR,
+                      method: p.paymentMethod,
+                      status: p.status,
+                      created_at: p.timestamp,
+                    }))
+                  );
+                  return;
+                }
+                if (q.includes('provider_usage')) {
+                  setSqlPreviewNote(`Live In-App Preview: ${serverUsageLogs.length} provider telemetry rows`);
+                  setSqlPreviewRows(
+                    serverUsageLogs.slice(0, 25).map((l) => ({
+                      provider_id: l.providerId,
+                      endpoint: l.endpoint,
+                      units_used: l.unitsUsed,
+                      credits: l.vizoraCreditsCharged,
+                      est_usd: l.estimatedCostUSD,
+                      status: l.status,
+                    }))
+                  );
+                  return;
+                }
+                if (q.includes('support_tickets')) {
+                  setSqlPreviewNote(`Live In-App Preview: ${mergedTickets.length} support tickets`);
+                  setSqlPreviewRows(
+                    mergedTickets.slice(0, 25).map((t) => ({
+                      id: t.id,
+                      customer: t.customerEmail,
+                      subject: t.subject,
+                      priority: t.priority,
+                      status: t.status,
+                    }))
+                  );
+                  return;
+                }
+                setSqlPreviewNote(`Live In-App Preview: ${mergedUsers.length} customer & wallet rows`);
+                setSqlPreviewRows(
+                  mergedUsers.slice(0, 25).map((u) => ({
+                    id: u.id,
+                    name: u.name,
+                    email: u.email,
+                    role: u.role,
+                    plan: u.subscriptionPlanId,
+                    ai_credits_balance: u.aiCreditsBalance,
+                    status: u.status || 'active',
+                  }))
+                );
+              };
+
+              const projectRefMatch = supaUrl.match(/^https?:\/\/([a-z0-9-]+)\.supabase\.co/i);
+              const supabaseSqlDashboardUrl = projectRefMatch
+                ? `https://supabase.com/dashboard/project/${projectRefMatch[1]}/sql/new`
+                : 'https://supabase.com/dashboard/project/_/sql/new';
+
+              return (
+                <div className="space-y-6">
+                  <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
+                    <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                      <div>
+                        <h2 className="text-lg font-black text-white font-['Space_Grotesk'] flex items-center gap-2">
+                          <Terminal className="w-5 h-5 text-emerald-400" />
+                          SQL Editor & Admin SQL Toolkit
+                        </h2>
+                        <p className="text-xs text-slate-400 mt-1">
+                          Edit, copy, download, or inspect full Vizora PostgreSQL migrations and Admin SQL scripts (role elevation, credit RPCs, audit queries).
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <a
+                          href={supabaseSqlDashboardUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold inline-flex items-center gap-1.5"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          Open Supabase SQL Editor
+                        </a>
+                        <button
+                          onClick={() => {
+                            navigator.clipboard.writeText(sqlEditorText);
+                            showToast('SQL copied to clipboard.');
+                          }}
+                          className="px-3.5 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 text-white font-bold inline-flex items-center gap-1.5"
+                        >
+                          <Copy className="w-3.5 h-3.5" />
+                          Copy SQL
+                        </button>
+                        <button
+                          onClick={handleDownloadSql}
+                          className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-bold inline-flex items-center gap-1.5"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          Download .sql
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Script & Preset Selector */}
+                    <div className="flex flex-wrap gap-1.5 text-xs">
+                      {(
+                        [
+                          { id: 'admin_promote', label: 'Admin SQL: Promote Admin' },
+                          { id: 'admin_credits', label: 'Admin SQL: Grant Credits' },
+                          { id: 'admin_audit', label: 'Admin SQL: Audit & Revenue' },
+                          { id: 'schema001', label: '001 Core Schema & RLS' },
+                          { id: 'schema002', label: '002 Studios Schema' },
+                          { id: 'admin003', label: '003 Full Admin SQL Toolkit' },
+                          { id: 'schema004', label: '004 Orders, Enquiries & Media' },
+                          { id: 'schema005', label: '005 Admin Auth & RBAC' },
+                        ] as const
+                      ).map((preset) => (
+                        <button
+                          key={preset.id}
+                          onClick={() => selectSqlPreset(preset.id)}
+                          className={`px-3 py-1.5 rounded-xl font-bold transition-colors ${
+                            sqlEditorTab === preset.id
+                              ? 'bg-emerald-600 text-white'
+                              : 'bg-slate-950 border border-slate-800 text-slate-300 hover:bg-slate-800'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {/* Dynamic Admin SQL Parameters */}
+                    {(sqlEditorTab === 'admin_promote' || sqlEditorTab === 'admin_credits') && (
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3.5 rounded-xl bg-slate-950 border border-slate-800 text-xs">
+                        <div>
+                          <label className="block font-bold text-slate-400 mb-1">Target User Email</label>
+                          <input
+                            type="email"
+                            value={sqlTargetEmail}
+                            onChange={(e) => {
+                              const nextEmail = e.target.value;
+                              setSqlTargetEmail(nextEmail);
+                              setSqlEditorText(
+                                buildSqlPreset(sqlEditorTab, nextEmail.replace(/'/g, "''").trim(), sqlTargetRole, sqlCreditDelta)
+                              );
+                            }}
+                            className="w-full px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white font-mono"
+                          />
+                        </div>
+                        {sqlEditorTab === 'admin_promote' ? (
+                          <div>
+                            <label className="block font-bold text-slate-400 mb-1">Role</label>
+                            <select
+                              value={sqlTargetRole}
+                              onChange={(e) => {
+                                const nextRole = e.target.value as 'super_admin' | 'admin' | 'customer';
+                                setSqlTargetRole(nextRole);
+                                setSqlEditorText(buildSqlPreset('admin_promote', cleanEmail, nextRole, sqlCreditDelta));
+                              }}
+                              className="w-full px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white font-mono"
+                            >
+                              <option value="super_admin">super_admin</option>
+                              <option value="admin">admin</option>
+                              <option value="customer">customer</option>
+                            </select>
+                          </div>
+                        ) : (
+                          <div>
+                            <label className="block font-bold text-slate-400 mb-1">Credit Delta (+/-)</label>
+                            <input
+                              type="number"
+                              value={sqlCreditDelta}
+                              onChange={(e) => {
+                                const nextDelta = parseInt(e.target.value, 10) || 0;
+                                setSqlCreditDelta(nextDelta);
+                                setSqlEditorText(buildSqlPreset('admin_credits', cleanEmail, sqlTargetRole, nextDelta));
+                              }}
+                              className="w-full px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white font-mono tabular-nums"
+                            />
+                          </div>
+                        )}
+                        <div className="flex items-end">
+                          <button
+                            type="button"
+                            onClick={() => setSqlEditorText(buildSqlPreset(sqlEditorTab))}
+                            className="w-full py-1.5 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold"
+                          >
+                            Reset SQL Template
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* SQL Code Textarea */}
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono">
+                        <span>PostgreSQL / Supabase SQL Editor</span>
+                        <span>{sqlEditorText.split('\n').length} lines • {sqlEditorText.length} chars</span>
+                      </div>
+                      <textarea
+                        rows={16}
+                        spellCheck={false}
+                        value={sqlEditorText}
+                        onChange={(e) => setSqlEditorText(e.target.value)}
+                        className="w-full p-4 rounded-xl bg-slate-950 border border-slate-800 text-emerald-300 font-mono text-xs leading-relaxed focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                      />
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={handleRunSqlPreview}
+                          className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                        >
+                          <Play className="w-3.5 h-3.5" />
+                          Run In-App Data Preview
+                        </button>
+                        <span className="text-[11px] text-slate-400">
+                          Read-only SELECT queries preview live app tables here; DDL & Admin RPCs execute inside Supabase SQL Editor.
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Preview Output */}
+                    {sqlPreviewNote && (
+                      <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-3 text-xs">
+                        <p className="font-bold text-emerald-300">{sqlPreviewNote}</p>
+                        {sqlPreviewRows && sqlPreviewRows.length > 0 && (
+                          <div className="overflow-x-auto">
+                            <table className="w-full text-left border-collapse font-mono text-[11px]">
+                              <thead>
+                                <tr className="border-b border-slate-800 text-slate-400">
+                                  {Object.keys(sqlPreviewRows[0]).map((col) => (
+                                    <th key={col} className="py-2 pr-4 font-bold uppercase">
+                                      {col}
+                                    </th>
+                                  ))}
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-800/70">
+                                {sqlPreviewRows.map((row, idx) => (
+                                  <tr key={idx}>
+                                    {Object.keys(sqlPreviewRows[0]).map((col) => (
+                                      <td key={col} className="py-2 pr-4 text-slate-200 whitespace-nowrap">
+                                        {String(row[col] ?? '')}
+                                      </td>
+                                    ))}
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
 
             {/* 15. WEBSITE SETTINGS */}
             {section === 'website' && (

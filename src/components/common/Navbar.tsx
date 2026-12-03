@@ -169,20 +169,6 @@ export const Navbar: React.FC<NavbarProps> = ({
               <span className="hidden md:inline">Dashboard</span>
             </button>
 
-            {/* Admin Panel Button */}
-            <button
-              onClick={() => onNavigate('admin')}
-              className={`p-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all whitespace-nowrap shrink-0 ${
-                currentTab === 'admin'
-                  ? 'bg-purple-700 text-white shadow-xs'
-                  : 'text-purple-700 hover:bg-purple-50 border border-purple-200'
-              }`}
-              title="Admin Portal"
-            >
-              <ShieldAlert className="w-4 h-4" />
-              <span className="hidden xl:inline">Admin</span>
-            </button>
-
             {/* User Dropdown / Login */}
             {user.id !== 'usr_guest' ? (
               <div className="relative">
@@ -327,16 +313,6 @@ export const Navbar: React.FC<NavbarProps> = ({
             >
               <LayoutDashboard className="w-4 h-4 text-blue-600" />
               Customer Dashboard
-            </button>
-            <button
-              onClick={() => {
-                onNavigate('admin');
-                setMobileMenuOpen(false);
-              }}
-              className="w-full py-2 px-3 rounded-lg bg-purple-50 text-purple-700 text-sm font-semibold flex items-center gap-2"
-            >
-              <ShieldAlert className="w-4 h-4 text-purple-600" />
-              Admin Management Portal
             </button>
           </div>
         </div>

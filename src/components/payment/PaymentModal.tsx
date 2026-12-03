@@ -19,6 +19,8 @@ import { PaymentTransaction, SubscriptionPlan } from '../../types';
 import { BUSINESS_SUPPORT } from '../../lib/constants';
 import { useVizoraStore } from '../../lib/store';
 import { safeFetchJson } from '../../lib/http';
+import { getSupabaseAccessToken, isSupabaseConfigured } from '../../lib/supabaseClient';
+import { isUuid, recordOrderAndPaymentInSupabase } from '../../lib/supabaseData';
 
 interface PaymentModalProps {
   plan: SubscriptionPlan | null;
@@ -45,7 +47,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
 
   const merchantUpi = adminSettings.merchantUpiId || 'vizorastudio@icici';
   const merchantName = adminSettings.merchantName || 'Vizora Creative Studio';
-  const orderRef = `VIZ_ORD_${Date.now().toString().slice(-6)}`;
+  const orderRef = `VIZ-ORD-${Date.now().toString().slice(-6)}`;
 
   // Construct standard UPI deep-link URI
   const upiDeepLink = `upi://pay?pa=${encodeURIComponent(merchantUpi)}&pn=${encodeURIComponent(
@@ -63,39 +65,82 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
     setTimeout(() => setCopiedUpi(false), 2000);
   };
 
-  // Process Razorpay simulation
+  const finalizeVerifiedPurchase = async (
+    paymentMethod: 'razorpay' | 'upi',
+    txRef: string,
+    serverResp: any
+  ) => {
+    let order = serverResp.order;
+    let payment = serverResp.payment;
+
+    if (!isUuid(payment?.id) && isSupabaseConfigured() && isUuid(user.id)) {
+      const supaSave = await recordOrderAndPaymentInSupabase({
+        orderNumber: order?.orderNumber || orderRef,
+        receiptId: serverResp.receiptId || `VIZ-REC-${Date.now().toString().slice(-6)}`,
+        userId: user.id,
+        customerName: user.name,
+        customerEmail: user.email,
+        serviceName: `${plan.name} (${plan.durationLabel})`,
+        planId: plan.id,
+        planName: plan.name,
+        durationMonths: plan.durationMonths,
+        creditsAdded: plan.aiCreditsPerMonth,
+        amountINR: plan.priceINR,
+        paymentMethod,
+        transactionRef: txRef,
+        merchantUpiId: merchantUpi,
+      });
+      if (supaSave.ok && supaSave.order && supaSave.payment) {
+        order = supaSave.order;
+        payment = supaSave.payment;
+      }
+    }
+
+    const txn = store.recordPaymentAndUpgrade(plan, paymentMethod, txRef, {
+      order,
+      payment,
+      receiptId: serverResp.receiptId,
+    });
+    setVerifiedTransaction(txn);
+    onSuccess(txn);
+  };
+
+  // Process Razorpay checkout verification
   const handleRazorpayPay = async () => {
+    if (isVerifying) return;
     setIsVerifying(true);
     setErrorMsg(null);
 
     try {
-      const { ok, data } = await safeFetchJson('/api/payment/verify', {
+      const token = await getSupabaseAccessToken();
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (token) headers.Authorization = `Bearer ${token}`;
+
+      const generatedRef = `pay_rzp_${Date.now()}`;
+      const { ok, data, error } = await safeFetchJson('/api/payment/verify', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           paymentMethod: 'razorpay',
           orderId: orderRef,
           planId: plan.id,
+          planName: plan.name,
           amount: plan.priceINR,
-          transactionRef: `pay_rzp_${Date.now()}`,
+          transactionRef: generatedRef,
+          userId: user.id,
+          userName: user.name,
+          userEmail: user.email,
         }),
       });
 
-      if (ok && data?.success && data?.verified) {
-        const txn = store.recordPaymentAndUpgrade(plan, 'razorpay', data.transactionRef);
-        setVerifiedTransaction(txn);
-        onSuccess(txn);
-      } else if (!data) {
-        const txn = store.recordPaymentAndUpgrade(plan, 'razorpay', `pay_local_${Date.now()}`);
-        setVerifiedTransaction(txn);
-        onSuccess(txn);
-      } else {
-        setErrorMsg(data.error || 'Payment verification failed on server. Please try again.');
+      if (!ok || !data?.success || !data?.verified) {
+        setErrorMsg(data?.error || error || 'Payment verification failed on server. Please try again.');
+        return;
       }
-    } catch {
-      const txn = store.recordPaymentAndUpgrade(plan, 'razorpay', `pay_local_${Date.now()}`);
-      setVerifiedTransaction(txn);
-      onSuccess(txn);
+
+      await finalizeVerifiedPurchase('razorpay', data.transactionRef || generatedRef, data);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Unable to verify payment with server. Please try again.');
     } finally {
       setIsVerifying(false);
     }
@@ -104,8 +149,9 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
   // Process Merchant UPI verification
   const handleUpiVerify = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!upiUtr || upiUtr.trim().length < 8) {
-      setErrorMsg('Please enter a valid 12-digit UPI UTR or Bank Reference Number.');
+    if (isVerifying) return;
+    if (!upiUtr || upiUtr.trim().length < 10) {
+      setErrorMsg('Please enter a valid UPI UTR or Bank Reference Number (min 10 characters).');
       return;
     }
 
@@ -113,33 +159,35 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
     setErrorMsg(null);
 
     try {
-      const { ok, data } = await safeFetchJson('/api/payment/verify', {
+      const token = await getSupabaseAccessToken();
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (token) headers.Authorization = `Bearer ${token}`;
+
+      const cleanUtr = upiUtr.trim();
+      const { ok, data, error } = await safeFetchJson('/api/payment/verify', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           paymentMethod: 'upi',
           orderId: orderRef,
           planId: plan.id,
+          planName: plan.name,
           amount: plan.priceINR,
-          transactionRef: upiUtr.trim(),
+          transactionRef: cleanUtr,
+          userId: user.id,
+          userName: user.name,
+          userEmail: user.email,
         }),
       });
 
-      if (ok && data?.success) {
-        const txn = store.recordPaymentAndUpgrade(plan, 'upi', upiUtr.trim());
-        setVerifiedTransaction(txn);
-        onSuccess(txn);
-      } else if (!data) {
-        const txn = store.recordPaymentAndUpgrade(plan, 'upi', upiUtr.trim());
-        setVerifiedTransaction(txn);
-        onSuccess(txn);
-      } else {
-        setErrorMsg(data.error || 'Could not verify UTR with merchant account. Please check ref number.');
+      if (!ok || !data?.success || !data?.verified) {
+        setErrorMsg(data?.error || error || 'Could not verify UTR with merchant account. Please check reference number.');
+        return;
       }
-    } catch {
-      const txn = store.recordPaymentAndUpgrade(plan, 'upi', upiUtr.trim());
-      setVerifiedTransaction(txn);
-      onSuccess(txn);
+
+      await finalizeVerifiedPurchase('upi', data.transactionRef || cleanUtr, data);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Network error while verifying UTR. Please try again.');
     } finally {
       setIsVerifying(false);
     }

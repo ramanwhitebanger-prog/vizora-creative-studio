@@ -223,12 +223,21 @@ export async function testSupabaseConnection(
   };
 }
 
+export type VizoraStorageFolder =
+  | 'uploads'
+  | 'projects'
+  | 'images'
+  | 'videos'
+  | 'audio'
+  | 'avatars'
+  | 'exports';
+
 export async function uploadMediaToSupabaseStorage(
   userId: string,
   file: Blob,
   fileName: string,
-  folder: 'videos' | 'images' | 'audio' | 'avatars' | 'exports'
-): Promise<{ url: string; path: string } | null> {
+  folder: VizoraStorageFolder
+): Promise<{ url: string; path: string; bucket: string } | null> {
   const client = getSupabaseClient();
   const cfg = getSupabaseConfig();
   if (!client) return null;
@@ -243,7 +252,7 @@ export async function uploadMediaToSupabaseStorage(
   });
 
   if (error) {
-    console.warn('Supabase Storage upload note:', error.message);
+    console.warn('Supabase Storage upload error:', error.message);
     return null;
   }
 
@@ -251,5 +260,51 @@ export async function uploadMediaToSupabaseStorage(
   return {
     url: data.publicUrl,
     path: storagePath,
+    bucket,
   };
 }
+
+export async function getStorageDownloadUrl(
+  storagePath: string,
+  bucketName?: string
+): Promise<string | null> {
+  const client = getSupabaseClient();
+  const cfg = getSupabaseConfig();
+  if (!client || !storagePath) return null;
+  const bucket = bucketName || cfg.storageBucket || 'vizora-media';
+
+  const { data: signed, error } = await client.storage
+    .from(bucket)
+    .createSignedUrl(storagePath, 3600, { download: true });
+
+  if (!error && signed?.signedUrl) {
+    return signed.signedUrl;
+  }
+  const { data: pub } = client.storage.from(bucket).getPublicUrl(storagePath);
+  return pub?.publicUrl || null;
+}
+
+export async function deleteMediaFromSupabaseStorage(
+  storagePath: string,
+  bucketName?: string
+): Promise<{ ok: boolean; error?: string }> {
+  const client = getSupabaseClient();
+  const cfg = getSupabaseConfig();
+  if (!client || !storagePath) {
+    return { ok: false, error: 'Supabase Storage not configured or missing path.' };
+  }
+  const bucket = bucketName || cfg.storageBucket || 'vizora-media';
+  const { error } = await client.storage.from(bucket).remove([storagePath]);
+  if (error) {
+    return { ok: false, error: error.message };
+  }
+  return { ok: true };
+}
+
+export async function getSupabaseAccessToken(): Promise<string | null> {
+  const client = getSupabaseClient();
+  if (!client) return null;
+  const { data } = await client.auth.getSession();
+  return data.session?.access_token || null;
+}
+

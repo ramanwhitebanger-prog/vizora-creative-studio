@@ -15,6 +15,8 @@ import {
 } from 'lucide-react';
 import { useVizoraStore } from '../../lib/store';
 import { SharedMediaItem, SharedMediaType } from '../../types';
+import { getStorageDownloadUrl, isSupabaseConfigured } from '../../lib/supabaseClient';
+import { isUuid, uploadAndRegisterMediaFile } from '../../lib/supabaseData';
 
 interface SharedMediaLibraryProps {
   onNavigate?: (tab: string) => void;
@@ -35,10 +37,12 @@ export const SharedMediaLibrary: React.FC<SharedMediaLibraryProps> = ({
   onNavigate,
   onOpenInPhotoEditor,
 }) => {
-  const { store } = useVizoraStore();
+  const { user, store } = useVizoraStore();
   const [filter, setFilter] = useState<SharedMediaType | 'all'>('all');
   const [search, setSearch] = useState('');
   const [notice, setNotice] = useState('');
+  const [errorNotice, setErrorNotice] = useState('');
+  const [uploading, setUploading] = useState(false);
 
   const items = store.getMediaLibrary(filter);
 
@@ -55,36 +59,81 @@ export const SharedMediaLibrary: React.FC<SharedMediaLibraryProps> = ({
 
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
-    if (!files || files.length === 0) return;
+    if (!files || files.length === 0 || uploading) return;
 
-    for (const file of Array.from(files)) {
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result || ''));
-        reader.onerror = () => reject(new Error('Read error'));
-        reader.readAsDataURL(file);
-      }).catch(() => '');
+    setErrorNotice('');
+    setNotice('');
+    setUploading(true);
+    const useCloudStorage = isSupabaseConfigured() && isUuid(user.id);
+    let uploadedCount = 0;
 
-      if (!dataUrl) continue;
+    try {
+      for (const file of Array.from(files)) {
+        let mediaType: SharedMediaType = 'image';
+        let folder: 'images' | 'videos' | 'audio' | 'uploads' = 'images';
+        if (file.type.startsWith('video/')) {
+          mediaType = 'video';
+          folder = 'videos';
+        } else if (file.type.startsWith('audio/')) {
+          mediaType = 'audio';
+          folder = 'audio';
+        }
 
-      let mediaType: SharedMediaType = 'image';
-      if (file.type.startsWith('video/')) mediaType = 'video';
-      else if (file.type.startsWith('audio/')) mediaType = 'audio';
+        const ext = file.name.split('.').pop()?.toLowerCase() || mediaType;
+        let finalUrl = '';
+        let storagePath: string | undefined;
 
-      const ext = file.name.split('.').pop()?.toLowerCase() || mediaType;
-      store.addMediaItem({
-        title: file.name.replace(/\.[^.]+$/, ''),
-        mediaType,
-        sourceStudio: 'upload',
-        fileFormat: ext,
-        url: dataUrl,
-        thumbnailUrl: mediaType === 'image' ? dataUrl : undefined,
-        sizeMB: Math.max(0.1, Number((file.size / (1024 * 1024)).toFixed(2))),
-        tags: ['upload', mediaType],
-      });
+        if (useCloudStorage) {
+          const cloudRes = await uploadAndRegisterMediaFile({
+            userId: user.id,
+            file,
+            fileName: file.name,
+            folder,
+            fileType: mediaType === 'video' ? 'video' : mediaType === 'audio' ? 'audio' : 'image',
+          });
+          if (cloudRes.error || !cloudRes.record) {
+            setErrorNotice(cloudRes.error || `Failed to upload ${file.name} to Supabase Storage.`);
+            continue;
+          }
+          store.addMediaFile(cloudRes.record);
+          finalUrl = cloudRes.record.publicUrl;
+          storagePath = cloudRes.record.storagePath;
+        } else {
+          finalUrl = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result || ''));
+            reader.onerror = () => reject(new Error('Read error'));
+            reader.readAsDataURL(file);
+          }).catch(() => '');
+        }
+
+        if (!finalUrl) continue;
+
+        store.addMediaItem({
+          title: file.name.replace(/\.[^.]+$/, ''),
+          mediaType,
+          sourceStudio: 'upload',
+          fileFormat: ext,
+          url: finalUrl,
+          thumbnailUrl: mediaType === 'image' ? finalUrl : undefined,
+          storagePath,
+          sizeMB: Math.max(0.1, Number((file.size / (1024 * 1024)).toFixed(2))),
+          tags: ['upload', mediaType],
+        });
+        uploadedCount++;
+      }
+
+      if (uploadedCount > 0) {
+        setNotice(
+          useCloudStorage
+            ? `${uploadedCount} file(s) uploaded to Supabase Storage & Shared Media Library.`
+            : 'Media uploaded to Shared Media Library (accessible across Design, Video, Photo & Voice studios).'
+        );
+      }
+    } finally {
+      setUploading(false);
+      e.target.value = '';
     }
-    setNotice('Media uploaded to Shared Media Library (accessible across Design, Video, Photo & Voice studios).');
-    e.target.value = '';
   };
 
   const handleOpenInDesign = (item: SharedMediaItem) => {
@@ -112,9 +161,16 @@ export const SharedMediaLibrary: React.FC<SharedMediaLibraryProps> = ({
     onNavigate?.('video-editor');
   };
 
-  const handleDownload = (item: SharedMediaItem) => {
+  const handleDownload = async (item: SharedMediaItem) => {
+    let downloadHref = item.url;
+    if (item.storagePath && isSupabaseConfigured()) {
+      const signed = await getStorageDownloadUrl(item.storagePath);
+      if (signed) downloadHref = signed;
+    }
     const a = document.createElement('a');
-    a.href = item.url;
+    a.href = downloadHref;
+    a.target = '_blank';
+    a.rel = 'noreferrer';
     a.download = `${item.title.replace(/\s+/g, '-')}.${item.fileFormat || 'png'}`;
     document.body.appendChild(a);
     a.click();
@@ -140,10 +196,11 @@ export const SharedMediaLibrary: React.FC<SharedMediaLibraryProps> = ({
           <div className="flex items-center gap-3">
             <label className="inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-gradient-to-r from-blue-600 to-purple-600 text-white text-xs font-bold cursor-pointer shadow-md hover:opacity-95">
               <Upload className="w-4 h-4" />
-              Upload Media
+              {uploading ? 'Uploading...' : 'Upload Media'}
               <input
                 type="file"
                 multiple
+                disabled={uploading}
                 accept="image/*,video/*,audio/*"
                 className="hidden"
                 onChange={handleUpload}
@@ -155,6 +212,11 @@ export const SharedMediaLibrary: React.FC<SharedMediaLibraryProps> = ({
         {notice && (
           <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-semibold">
             {notice}
+          </div>
+        )}
+        {errorNotice && (
+          <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold">
+            {errorNotice}
           </div>
         )}
 

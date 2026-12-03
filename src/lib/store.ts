@@ -1,13 +1,19 @@
 import { useState, useEffect } from 'react';
+import type { User as SupabaseAuthUser } from '@supabase/supabase-js';
 import {
   AdminSettings,
   AIToolSetting,
   CreditTransaction,
   DesignProject,
   DesignTemplate,
+  EnquiryRecord,
+  EnquiryStatus,
   ExportItem,
   GenerationHistoryItem,
+  MediaFileRecord,
   NotificationItem,
+  OrderRecord,
+  OrderStatus,
   PaymentTransaction,
   PlanId,
   Project,
@@ -31,6 +37,15 @@ import {
   SAMPLE_MEDIA,
 } from './constants';
 import { getSupabaseClient } from './supabaseClient';
+import {
+  deleteMediaFileFromSupabase,
+  deleteProjectFromSupabase,
+  fetchSessionUserProfileAndRole,
+  fetchUserWorkspaceFromSupabase,
+  isUuid,
+  markNotificationReadInSupabase,
+  updateSupabaseProfile,
+} from './supabaseData';
 
 const STORAGE_KEYS = {
   USER: 'vizora_current_user',
@@ -42,8 +57,11 @@ const STORAGE_KEYS = {
   TEMPLATES: 'vizora_saved_templates',
   DESIGN_TEMPLATES: 'vizora_design_templates',
   MEDIA_LIBRARY: 'vizora_shared_media_library',
+  MEDIA_FILES: 'vizora_media_files',
   VOICE_CLONES: 'vizora_voice_clones',
   TICKETS: 'vizora_support_tickets',
+  ENQUIRIES: 'vizora_enquiries',
+  ORDERS: 'vizora_orders',
   NOTIFICATIONS: 'vizora_notifications',
   AI_TOOLS: 'vizora_ai_tool_settings',
   CREDIT_TXNS: 'vizora_credit_transactions',
@@ -427,6 +445,9 @@ export const VizoraStore = {
       ? current.filter((id) => id !== toolId)
       : [...current, toolId];
     this.setUser({ ...user, favouriteTools: next });
+    if (isUuid(user.id)) {
+      void updateSupabaseProfile(user.id, { favouriteTools: next });
+    }
   },
 
   // Plans
@@ -635,6 +656,7 @@ export const VizoraStore = {
       STORAGE_KEYS.PROJECTS,
       all.filter((p) => p.id !== projectId)
     );
+    void deleteProjectFromSupabase(projectId);
   },
 
   renameProject(projectId: string, newTitle: string): void {
@@ -645,6 +667,10 @@ export const VizoraStore = {
         : p
     );
     setLocalItem(STORAGE_KEYS.PROJECTS, updated);
+    const renamed = updated.find((p) => p.id === projectId);
+    if (renamed) {
+      void syncProjectToSupabase(renamed);
+    }
   },
 
   // Shared Media Library (Cross-Studio Hub)
@@ -673,10 +699,37 @@ export const VizoraStore = {
 
   deleteMediaItem(id: string): void {
     const all = getLocalItem<SharedMediaItem[]>(STORAGE_KEYS.MEDIA_LIBRARY, SEED_MEDIA_LIBRARY);
+    const target = all.find((m) => m.id === id);
     setLocalItem(
       STORAGE_KEYS.MEDIA_LIBRARY,
       all.filter((m) => m.id !== id)
     );
+    if (target?.storagePath) {
+      void deleteMediaFileFromSupabase(id, target.storagePath);
+    }
+  },
+
+  // Cloud Media Files Registry (Supabase Storage `media_files`)
+  getMediaFiles(allUsersMode = false): MediaFileRecord[] {
+    const user = this.getUser();
+    const all = getLocalItem<MediaFileRecord[]>(STORAGE_KEYS.MEDIA_FILES, []);
+    return allUsersMode ? all : all.filter((f) => f.userId === user.id);
+  },
+
+  addMediaFile(record: MediaFileRecord): void {
+    const all = getLocalItem<MediaFileRecord[]>(STORAGE_KEYS.MEDIA_FILES, []);
+    const filtered = all.filter((f) => f.id !== record.id);
+    filtered.unshift(record);
+    setLocalItem(STORAGE_KEYS.MEDIA_FILES, filtered.slice(0, 300));
+  },
+
+  deleteMediaFile(id: string, storagePath?: string, storageBucket?: string): void {
+    const all = getLocalItem<MediaFileRecord[]>(STORAGE_KEYS.MEDIA_FILES, []);
+    setLocalItem(
+      STORAGE_KEYS.MEDIA_FILES,
+      all.filter((f) => f.id !== id)
+    );
+    void deleteMediaFileFromSupabase(id, storagePath, storageBucket);
   },
 
   // Cross-Studio Handoff Bridge
@@ -824,6 +877,7 @@ export const VizoraStore = {
       STORAGE_KEYS.NOTIFICATIONS,
       all.map((n) => (n.id === id ? { ...n, isRead: true } : n))
     );
+    void markNotificationReadInSupabase(id);
   },
 
   // Support Tickets
@@ -846,6 +900,93 @@ export const VizoraStore = {
     setLocalItem(
       STORAGE_KEYS.TICKETS,
       all.map((t) => (t.id === id ? { ...t, ...updates, updatedAt: new Date().toISOString() } : t))
+    );
+  },
+
+  // Contact Enquiries
+  getEnquiries(allUsersMode = false): EnquiryRecord[] {
+    const user = this.getUser();
+    const all = getLocalItem<EnquiryRecord[]>(STORAGE_KEYS.ENQUIRIES, []);
+    return allUsersMode
+      ? all
+      : all.filter((e) => e.userId === user.id || e.email.toLowerCase() === user.email.toLowerCase());
+  },
+
+  addEnquiry(enquiry: EnquiryRecord): void {
+    const all = getLocalItem<EnquiryRecord[]>(STORAGE_KEYS.ENQUIRIES, []);
+    const filtered = all.filter((e) => e.id !== enquiry.id);
+    filtered.unshift(enquiry);
+    setLocalItem(STORAGE_KEYS.ENQUIRIES, filtered.slice(0, 300));
+  },
+
+  updateEnquiryStatus(id: string, status: EnquiryStatus, adminNotes?: string): void {
+    const all = getLocalItem<EnquiryRecord[]>(STORAGE_KEYS.ENQUIRIES, []);
+    setLocalItem(
+      STORAGE_KEYS.ENQUIRIES,
+      all.map((e) =>
+        e.id === id
+          ? {
+              ...e,
+              status,
+              ...(adminNotes !== undefined ? { adminNotes } : {}),
+              updatedAt: new Date().toISOString(),
+            }
+          : e
+      )
+    );
+  },
+
+  deleteEnquiry(id: string): void {
+    const all = getLocalItem<EnquiryRecord[]>(STORAGE_KEYS.ENQUIRIES, []);
+    setLocalItem(
+      STORAGE_KEYS.ENQUIRIES,
+      all.filter((e) => e.id !== id)
+    );
+  },
+
+  // Customer Orders
+  getOrders(allUsersMode = false): OrderRecord[] {
+    const user = this.getUser();
+    const all = getLocalItem<OrderRecord[]>(STORAGE_KEYS.ORDERS, []);
+    return allUsersMode
+      ? all
+      : all.filter(
+          (o) =>
+            o.userId === user.id ||
+            (user.email !== 'guest@vizorastudio.com' &&
+              o.customerEmail.toLowerCase() === user.email.toLowerCase())
+        );
+  },
+
+  addOrder(order: OrderRecord): void {
+    const all = getLocalItem<OrderRecord[]>(STORAGE_KEYS.ORDERS, []);
+    const filtered = all.filter((o) => o.id !== order.id && o.orderNumber !== order.orderNumber);
+    filtered.unshift(order);
+    setLocalItem(STORAGE_KEYS.ORDERS, filtered.slice(0, 300));
+  },
+
+  updateOrderStatus(id: string, status: OrderStatus, notes?: string): void {
+    const all = getLocalItem<OrderRecord[]>(STORAGE_KEYS.ORDERS, []);
+    setLocalItem(
+      STORAGE_KEYS.ORDERS,
+      all.map((o) =>
+        o.id === id
+          ? {
+              ...o,
+              status,
+              ...(notes !== undefined ? { notes } : {}),
+              updatedAt: new Date().toISOString(),
+            }
+          : o
+      )
+    );
+  },
+
+  deleteOrder(id: string): void {
+    const all = getLocalItem<OrderRecord[]>(STORAGE_KEYS.ORDERS, []);
+    setLocalItem(
+      STORAGE_KEYS.ORDERS,
+      all.filter((o) => o.id !== id)
     );
   },
 
@@ -904,14 +1045,21 @@ export const VizoraStore = {
   recordPaymentAndUpgrade(
     plan: SubscriptionPlan,
     paymentMethod: 'razorpay' | 'upi',
-    transactionRef: string
+    transactionRef: string,
+    serverData?: {
+      order?: OrderRecord;
+      payment?: PaymentTransaction;
+      newBalance?: number;
+      creditsAdded?: number;
+      receiptId?: string;
+    }
   ): PaymentTransaction {
     const user = this.getUser();
-    const receiptId = `VIZ-REC-${Date.now().toString().slice(-6)}`;
-    const orderId = `order_${Date.now()}`;
+    const receiptId = serverData?.receiptId || serverData?.payment?.receiptId || `VIZ-REC-${Date.now().toString().slice(-6)}`;
+    const orderId = serverData?.order?.orderNumber || serverData?.payment?.orderId || `VIZ-ORD-${Date.now().toString().slice(-6)}`;
     const adminSettings = this.getAdminSettings();
 
-    const payment: PaymentTransaction = {
+    const payment: PaymentTransaction = serverData?.payment || {
       id: `pay_${Date.now()}`,
       orderId,
       receiptId,
@@ -929,27 +1077,173 @@ export const VizoraStore = {
     };
 
     const allPayments = getLocalItem<PaymentTransaction[]>(STORAGE_KEYS.PAYMENTS, []);
-    allPayments.unshift(payment);
-    setLocalItem(STORAGE_KEYS.PAYMENTS, allPayments);
+    const filteredPayments = allPayments.filter((p) => p.id !== payment.id);
+    filteredPayments.unshift(payment);
+    setLocalItem(STORAGE_KEYS.PAYMENTS, filteredPayments);
 
-    const durationDays = plan.durationMonths * 30;
+    const order: OrderRecord = serverData?.order || {
+      id: `ord_${Date.now()}`,
+      orderNumber: orderId,
+      userId: user.id,
+      customerName: user.name,
+      customerEmail: user.email,
+      serviceName: `${plan.name} (${plan.durationLabel})`,
+      planId: plan.id,
+      amountINR: plan.priceINR,
+      paymentMethod,
+      status: 'completed',
+      transactionRef,
+      notes: `Subscription activated • Receipt ${receiptId}`,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    this.addOrder(order);
+
+    const durationDays = Math.max(1, plan.durationMonths) * 30;
     const newExpiry = new Date(Date.now() + durationDays * 24 * 60 * 60 * 1000).toISOString();
+    const creditsAdded = serverData?.creditsAdded ?? plan.aiCreditsPerMonth;
+    const nextBalance =
+      typeof serverData?.newBalance === 'number'
+        ? serverData.newBalance
+        : user.aiCreditsBalance + creditsAdded;
+
     const updatedUser: User = {
       ...user,
       subscriptionPlanId: plan.id,
       subscriptionStatus: 'active',
       subscriptionExpiry: newExpiry,
-      aiCreditsBalance: user.aiCreditsBalance + plan.aiCreditsPerMonth,
+      aiCreditsBalance: nextBalance,
     };
     this.setUser(updatedUser);
 
-    this.addCredits(
-      plan.aiCreditsPerMonth,
-      'purchase',
-      `Upgrade bonus: ${plan.name} monthly allowance`
-    );
+    const txns = getLocalItem<CreditTransaction[]>(STORAGE_KEYS.CREDIT_TXNS, []);
+    txns.unshift({
+      id: `tx_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      userId: user.id,
+      toolName: 'Subscription Upgrade',
+      amount: creditsAdded,
+      type: 'purchase',
+      timestamp: new Date().toISOString(),
+      balanceAfter: nextBalance,
+      description: `Upgrade bonus: ${plan.name} (${plan.durationLabel})`,
+    });
+    setLocalItem(STORAGE_KEYS.CREDIT_TXNS, txns);
 
     return payment;
+  },
+
+  recordCreditPackPurchase(
+    packId: string,
+    packLabel: string,
+    creditsAdded: number,
+    amountINR: number,
+    paymentMethod: 'razorpay' | 'upi',
+    transactionRef: string,
+    serverData?: {
+      order?: OrderRecord;
+      payment?: PaymentTransaction;
+      newBalance?: number;
+      receiptId?: string;
+    }
+  ): PaymentTransaction {
+    const user = this.getUser();
+    const receiptId = serverData?.receiptId || serverData?.payment?.receiptId || `VIZ-REC-${Date.now().toString().slice(-6)}`;
+    const orderId = serverData?.order?.orderNumber || serverData?.payment?.orderId || `VIZ-ORD-${Date.now().toString().slice(-6)}`;
+    const adminSettings = this.getAdminSettings();
+
+    const payment: PaymentTransaction = serverData?.payment || {
+      id: `pay_${Date.now()}`,
+      orderId,
+      receiptId,
+      userId: user.id,
+      userEmail: user.email,
+      planId: packId,
+      planName: `${packLabel} (${creditsAdded} AI Credits)`,
+      amountINR,
+      paymentMethod,
+      status: 'verified',
+      transactionRef,
+      timestamp: new Date().toISOString(),
+      merchantUpiId: adminSettings.merchantUpiId,
+      notes: `Purchased ${creditsAdded} AI Credits`,
+    };
+
+    const allPayments = getLocalItem<PaymentTransaction[]>(STORAGE_KEYS.PAYMENTS, []);
+    allPayments.unshift(payment);
+    setLocalItem(STORAGE_KEYS.PAYMENTS, allPayments);
+
+    const order: OrderRecord = serverData?.order || {
+      id: `ord_${Date.now()}`,
+      orderNumber: orderId,
+      userId: user.id,
+      customerName: user.name,
+      customerEmail: user.email,
+      serviceName: `${packLabel} (${creditsAdded} AI Credits)`,
+      planId: packId,
+      amountINR,
+      paymentMethod,
+      status: 'completed',
+      transactionRef,
+      notes: `Credits top-up • Receipt ${receiptId}`,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    this.addOrder(order);
+
+    const nextBalance =
+      typeof serverData?.newBalance === 'number'
+        ? serverData.newBalance
+        : user.aiCreditsBalance + creditsAdded;
+
+    this.setUser({ ...user, aiCreditsBalance: nextBalance });
+
+    const txns = getLocalItem<CreditTransaction[]>(STORAGE_KEYS.CREDIT_TXNS, []);
+    txns.unshift({
+      id: `tx_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      userId: user.id,
+      toolName: 'AI Credit Top-Up',
+      amount: creditsAdded,
+      type: 'purchase',
+      timestamp: new Date().toISOString(),
+      balanceAfter: nextBalance,
+      description: `Purchased ${packLabel} (+${creditsAdded} AI Credits)`,
+    });
+    setLocalItem(STORAGE_KEYS.CREDIT_TXNS, txns);
+
+    return payment;
+  },
+
+  async hydrateFromSupabase(authUser: SupabaseAuthUser): Promise<User> {
+    const { user } = await fetchSessionUserProfileAndRole(authUser);
+    this.setUser(user);
+
+    fetch('/api/auth/sync-user', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: user.id,
+        email: user.email,
+        name: user.name,
+        avatarUrl: user.avatarUrl,
+        aiCreditsBalance: user.aiCreditsBalance,
+      }),
+    }).catch(() => {});
+
+    const workspace = await fetchUserWorkspaceFromSupabase(authUser.id);
+    if (workspace) {
+      setLocalItem(STORAGE_KEYS.PROJECTS, workspace.projects);
+      setLocalItem(STORAGE_KEYS.ORDERS, workspace.orders);
+      setLocalItem(STORAGE_KEYS.PAYMENTS, workspace.payments);
+      setLocalItem(STORAGE_KEYS.ENQUIRIES, workspace.enquiries);
+      setLocalItem(STORAGE_KEYS.MEDIA_FILES, workspace.mediaFiles);
+      setLocalItem(STORAGE_KEYS.MEDIA_LIBRARY, workspace.mediaLibrary);
+      setLocalItem(STORAGE_KEYS.HISTORY, workspace.history);
+      setLocalItem(STORAGE_KEYS.CREDIT_TXNS, workspace.creditTransactions);
+      setLocalItem(STORAGE_KEYS.NOTIFICATIONS, workspace.notifications);
+      setLocalItem(STORAGE_KEYS.TICKETS, workspace.tickets);
+    }
+
+    return user;
   },
 
   // Auth Operations
