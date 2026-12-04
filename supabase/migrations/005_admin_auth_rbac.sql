@@ -37,8 +37,8 @@ BEGIN
   VALUES (NEW.id, 'customer')
   ON CONFLICT (user_id) DO NOTHING;
 
-  INSERT INTO public.credit_wallets (user_id, balance, monthly_allowance)
-  VALUES (NEW.id, 15, 5)
+  INSERT INTO public.credit_wallets (user_id, balance, monthly_allowance, total_earned)
+  VALUES (NEW.id, 20, 20, 20)
   ON CONFLICT (user_id) DO NOTHING;
 
   RETURN NEW;

@@ -126,11 +126,11 @@ CREATE TABLE IF NOT EXISTS public.design_templates (
 );
 CREATE INDEX IF NOT EXISTS idx_design_templates_cat ON public.design_templates(category, enabled);
 
--- 6. GENERATED AUDIO (ElevenLabs & Gemini Voice/SFX/Music history)
+-- 6. GENERATED AUDIO (Gemini Speech & Lyria AI Music history)
 CREATE TABLE IF NOT EXISTS public.generated_audio (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
-  provider TEXT NOT NULL CHECK (provider IN ('elevenlabs', 'gemini', 'lyria')),
+  provider TEXT NOT NULL CHECK (provider IN ('gemini', 'lyria')),
   feature TEXT NOT NULL,
   title TEXT NOT NULL,
   prompt TEXT,

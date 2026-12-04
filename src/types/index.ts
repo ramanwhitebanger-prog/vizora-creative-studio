@@ -280,17 +280,27 @@ export interface PhotoAdjustments {
   rotation: number;
   flipH: boolean;
   flipV: boolean;
+  warmth?: number;
+  highlights?: number;
+  shadows?: number;
+  vignette?: number;
+  sharpen?: number;
 }
 
 export interface PhotoLayer {
   id: string;
-  type: 'text' | 'shape' | 'sticker';
+  type: 'text' | 'shape' | 'sticker' | 'paint';
   content: string;
   x: number;
   y: number;
   size: number;
   color: string;
   rotation?: number;
+  opacity?: number;
+  blendMode?: GlobalCompositeOperation;
+  width?: number;
+  height?: number;
+  visible?: boolean;
 }
 
 export interface PhotoProjectData {
@@ -300,6 +310,7 @@ export interface PhotoProjectData {
   layers: PhotoLayer[];
   width: number;
   height: number;
+  paintDataUrl?: string;
 }
 
 export interface PhotoProject extends BaseProject {
@@ -420,26 +431,6 @@ export interface SharedMediaItem {
   createdAt: string;
 }
 
-export interface ElevenLabsVoice {
-  voice_id: string;
-  name: string;
-  category: string;
-  description?: string;
-  preview_url?: string;
-  labels?: Record<string, string>;
-}
-
-export interface VoiceCloneRecord {
-  voiceId: string;
-  userId: string;
-  name: string;
-  description?: string;
-  language: string;
-  consentConfirmed: boolean;
-  consentStatement: string;
-  createdAt: string;
-}
-
 export interface ProviderUsageLog {
   id: string;
   userId?: string;
@@ -555,9 +546,7 @@ export interface AIProviderConfig {
     | 'bg_removal'
     | 'rendering'
     | 'audio_enhance'
-    | 'music'
-    | 'sfx'
-    | 'voice_clone';
+    | 'music';
   modelName: string;
   enabled: boolean;
   status: AIProviderStatus;

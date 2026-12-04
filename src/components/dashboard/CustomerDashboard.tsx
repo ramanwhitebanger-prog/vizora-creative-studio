@@ -50,7 +50,7 @@ import {
   SupportTicket,
 } from '../../types';
 import { BUSINESS_SUPPORT, VIZORA_LOGO_URL } from '../../lib/constants';
-import { useVizoraStore } from '../../lib/store';
+import { getAdminAuthToken, useVizoraStore } from '../../lib/store';
 import {
   getStorageDownloadUrl,
   getSupabaseClient,
@@ -65,6 +65,7 @@ import {
 import { safeFetchJson } from '../../lib/http';
 import { AIToolsStudio } from '../ai/AIToolsStudio';
 import { SharedMediaLibrary } from '../media/SharedMediaLibrary';
+import { VizoraAIAudioStudio } from '../audio/VizoraAIAudioStudio';
 
 type SidebarSection =
   | 'overview'
@@ -751,6 +752,36 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                   </div>
                 </div>
 
+                {/* Low / Exhausted Credits Banner for Customers */}
+                {!(Boolean(getAdminAuthToken()) || user.role === 'admin') &&
+                  user.aiCreditsBalance <= 0 && (
+                    <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="flex items-start gap-2.5 text-xs text-amber-900">
+                        <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                        <div>
+                          <p className="font-bold">All free credits have been used</p>
+                          <p className="text-amber-800 mt-0.5">
+                            Upgrade to a Vizora Pro plan or top up credits to continue using paid AI generation tools.
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          onClick={onOpenPricing}
+                          className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold"
+                        >
+                          Upgrade Subscription
+                        </button>
+                        <button
+                          onClick={onOpenRecharge}
+                          className="px-3.5 py-2 rounded-xl bg-white border border-amber-300 text-amber-900 text-xs font-bold hover:bg-amber-100"
+                        >
+                          Buy Credits
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
                 {/* 5 KPI Cards */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-4">
                   <div className="bg-white rounded-2xl border border-slate-200 p-4 flex items-center justify-between">
@@ -1095,17 +1126,24 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
             )}
 
             {section === 'audio-studio' && (
-              <div className="space-y-4">
+              <div className="space-y-6">
                 <div className="bg-white rounded-2xl border border-slate-200 p-4 flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <h2 className="text-base font-black text-slate-900 font-['Space_Grotesk']">
-                      AI Audio & Voiceover Studio
+                      AI Audio &amp; Voiceover Studio
                     </h2>
                     <p className="text-xs text-slate-500">
-                      Generate Hindi/English/Hinglish studio voices, clone voices, create SFX/music, or edit waveforms.
+                      Generate Hindi/English/Hinglish studio voices, ad scripts, MP3 downloads, or edit waveforms.
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      onClick={() => onNavigate?.('ai-audio-studio')}
+                      className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-blue-600 via-purple-600 to-pink-600 hover:opacity-95 text-white text-xs font-bold flex items-center gap-1.5"
+                    >
+                      <Mic className="w-3.5 h-3.5" />
+                      Fullscreen AI Audio Studio
+                    </button>
                     <button
                       onClick={() => onNavigate?.('voice-studio')}
                       className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center gap-1.5"
@@ -1122,6 +1160,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                     </button>
                   </div>
                 </div>
+                <VizoraAIAudioStudio onNavigate={onNavigate} />
                 <AIToolsStudio
                   compactHeader
                   initialCategory="audio"
@@ -1904,8 +1943,11 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                       {user.aiCreditsBalance} Credits
                     </div>
                     <p className="text-xs text-slate-300 mt-1">
-                      Plan: {currentPlan.name} ({currentPlan.aiCreditsPerMonth} monthly credits) •
-                      Auto-refund protection enabled on all AI endpoints.
+                      Plan: {currentPlan.name} (
+                      {currentPlan.id === 'free'
+                        ? `${currentPlan.aiCreditsPerMonth} free signup credits`
+                        : `${currentPlan.aiCreditsPerMonth} monthly credits`}
+                      ) • Auto-refund protection enabled on all AI endpoints.
                     </p>
                   </div>
                   <div className="flex flex-wrap gap-2">

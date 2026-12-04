@@ -137,9 +137,9 @@ CREATE INDEX IF NOT EXISTS idx_generated_media_user ON public.generated_media(us
 -- 7. CREDIT WALLETS
 CREATE TABLE IF NOT EXISTS public.credit_wallets (
   user_id UUID PRIMARY KEY REFERENCES public.profiles(id) ON DELETE CASCADE,
-  balance INT NOT NULL DEFAULT 15 CHECK (balance >= 0),
-  monthly_allowance INT NOT NULL DEFAULT 5,
-  total_earned INT NOT NULL DEFAULT 15,
+  balance INT NOT NULL DEFAULT 20 CHECK (balance >= 0),
+  monthly_allowance INT NOT NULL DEFAULT 20,
+  total_earned INT NOT NULL DEFAULT 20,
   total_spent INT NOT NULL DEFAULT 0,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -340,8 +340,8 @@ BEGIN
   VALUES (NEW.id, 'customer')
   ON CONFLICT (user_id) DO NOTHING;
 
-  INSERT INTO public.credit_wallets (user_id, balance, monthly_allowance)
-  VALUES (NEW.id, 15, 5)
+  INSERT INTO public.credit_wallets (user_id, balance, monthly_allowance, total_earned)
+  VALUES (NEW.id, 20, 20, 20)
   ON CONFLICT (user_id) DO NOTHING;
 
   RETURN NEW;

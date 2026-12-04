@@ -22,7 +22,12 @@ import {
   Film,
 } from 'lucide-react';
 import { AIProject, AspectRatio, ProjectType } from '../../types';
-import { useVizoraStore } from '../../lib/store';
+import {
+  generateRequestId,
+  getAdminAuthToken,
+  getRequestAuthHeaders,
+  useVizoraStore,
+} from '../../lib/store';
 import { safeFetchJson } from '../../lib/http';
 
 interface AIToolsStudioProps {
@@ -111,6 +116,7 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
   const categoryTools = aiTools.filter((t) => t.category === activeCategory);
   const currentToolObj =
     aiTools.find((t) => t.toolId === selectedTool) || categoryTools[0] || aiTools[0];
+  const isAdminSession = Boolean(getAdminAuthToken()) || user.role === 'admin';
   const requiredCredits = currentToolObj ? currentToolObj.creditCost : 1;
   const isFavourite = (user.favouriteTools || []).includes(currentToolObj.toolId);
 
@@ -171,9 +177,12 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
       return;
     }
 
-    if (user.aiCreditsBalance < requiredCredits) {
+    if (!isAdminSession && user.aiCreditsBalance < requiredCredits) {
+      setErrorStatus('insufficient_credits');
       setErrorMsg(
-        `Insufficient AI Credits. Balance: ${user.aiCreditsBalance}, required: ${requiredCredits}. Please top up your Credit Wallet.`
+        user.aiCreditsBalance === 0
+          ? `Your 20 free credits have been used. Please upgrade your subscription or top up credits to use ${currentToolObj.toolName}.`
+          : `Insufficient AI Credits. Balance: ${user.aiCreditsBalance}, required: ${requiredCredits}. Please top up your Credit Wallet.`
       );
       return;
     }
@@ -189,11 +198,12 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
 
     try {
       const toolId = currentToolObj.toolId;
+      const authHeaders = await getRequestAuthHeaders(true);
       const baseAuthPayload = {
         userId: user.id,
         userEmail: user.email,
         userName: user.name,
-        clientBalance: user.aiCreditsBalance,
+        requestId: generateRequestId(),
         toolId,
         toolName: currentToolObj.toolName,
       };
@@ -201,7 +211,10 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
       // 1. Client-side interactive Background Remover if image uploaded without requiring paid image model
       if (toolId === 'ai_bg_remover' && uploadedImageBase64) {
         const cutoutUrl = await runClientBackgroundCutout(uploadedImageBase64);
-        store.deductCredits(requiredCredits, currentToolObj.toolName, `Background removal: ${uploadedFileName}`);
+        const charged = isAdminSession ? 0 : requiredCredits;
+        if (!isAdminSession && charged > 0) {
+          store.deductCredits(charged, currentToolObj.toolName, `Background removal: ${uploadedFileName}`);
+        }
         setOutputImageUrl(cutoutUrl);
         setOutputResult('Transparent PNG cutout created cleanly. Ready for download or Photo Editor.');
         const proj: AIProject = {
@@ -221,7 +234,7 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
             prompt: prompt || uploadedFileName || 'Background Removal',
             outputResult: 'Transparent PNG cutout',
             outputImageUrl: cutoutUrl,
-            creditsUsed: requiredCredits,
+            creditsUsed: charged,
           },
         };
         store.saveProject(proj);
@@ -247,19 +260,23 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
           previewUrl: cutoutUrl,
           outputText: 'Transparent PNG generated',
           status: 'completed',
-          usedCredits: requiredCredits,
+          usedCredits: charged,
           createdAt: new Date().toISOString(),
         });
-        setNotification(`Completed! ${requiredCredits} Credits deducted.`);
+        setNotification(
+          isAdminSession
+            ? 'Completed cleanly (Admin Unlimited Credits).'
+            : `Completed! ${charged} Credits deducted.`
+        );
         setIsProcessing(false);
         return;
       }
 
-      // 1b. AI Text-to-Video (Gemini Omni Flash) Route
+      // 1b. AI Text-to-Video (Async Job Polling supported for Vercel & Local Server)
       if (toolId === 'ai_video_gen') {
         const { ok, data, error } = await safeFetchJson('/api/ai/video', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authHeaders,
           body: JSON.stringify({
             ...baseAuthPayload,
             prompt,
@@ -280,26 +297,75 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
           setIsProcessing(false);
           return;
         }
-        store.syncCreditsFromServer(
-          data.creditsBalance,
-          'deduction',
-          currentToolObj.toolName,
-          -data.creditsUsed,
-          `AI Video: ${prompt.slice(0, 32)}`
-        );
-        setOutputVideoUrl(data.videoUrl);
+
+        let resolvedVideoUrl = data.videoUrl as string | undefined;
+        let resolvedBalance = data.creditsBalance as number | undefined;
+        let resolvedUsed = (data.creditsUsed as number | undefined) ?? requiredCredits;
+        let resolvedHistory = data.historyItem;
+
+        if (!resolvedVideoUrl && data.status === 'processing' && data.jobId) {
+          setNotification('AI Video job queued — rendering frames...');
+          const pollHeaders = await getRequestAuthHeaders(false);
+          for (let attempt = 0; attempt < 28; attempt++) {
+            await new Promise((r) => setTimeout(r, 2500));
+            const pollRes = await safeFetchJson(`/api/ai/jobs/${data.jobId}`, {
+              headers: pollHeaders,
+            });
+            if (!pollRes.ok) continue;
+            const job = pollRes.data;
+            if (typeof job?.creditsBalance === 'number') resolvedBalance = job.creditsBalance;
+            if (job?.status === 'completed' && job?.videoUrl) {
+              resolvedVideoUrl = job.videoUrl;
+              resolvedUsed = job.creditsUsed ?? resolvedUsed;
+              resolvedHistory = job.historyItem || resolvedHistory;
+              break;
+            }
+            if (job?.status === 'failed') {
+              if (typeof job?.creditsBalance === 'number') {
+                store.syncCreditsFromServer(job.creditsBalance);
+              }
+              if (job?.historyItem) store.addGenerationHistory(job.historyItem);
+              setErrorStatus('api_error');
+              setErrorMsg(job?.error || 'AI Video rendering failed; any deducted credits were refunded.');
+              setIsProcessing(false);
+              return;
+            }
+          }
+        }
+
+        if (!resolvedVideoUrl) {
+          setErrorStatus('api_error');
+          setErrorMsg('AI Video job is still processing. Check Generation History shortly or try again.');
+          setIsProcessing(false);
+          return;
+        }
+
+        if (typeof resolvedBalance === 'number') {
+          store.syncCreditsFromServer(
+            resolvedBalance,
+            resolvedUsed > 0 ? 'deduction' : undefined,
+            currentToolObj.toolName,
+            resolvedUsed > 0 ? -resolvedUsed : undefined,
+            `AI Video: ${prompt.slice(0, 32)}`
+          );
+        }
+        setOutputVideoUrl(resolvedVideoUrl);
         setOutputResult(`Generated AI video clip (${aspectRatio}). Ready to import into Video Studio.`);
         store.addMediaItem({
           title: `AI Video: ${prompt.slice(0, 26)}`,
           mediaType: 'video',
           sourceStudio: 'ai',
           fileFormat: 'mp4',
-          url: data.videoUrl,
+          url: resolvedVideoUrl,
           sizeMB: 6.5,
           tags: ['ai-video', 'omni'],
         });
-        if (data.historyItem) store.addGenerationHistory(data.historyItem);
-        setNotification(`AI Video ready! ${data.creditsUsed} Credits deducted.`);
+        if (resolvedHistory) store.addGenerationHistory(resolvedHistory);
+        setNotification(
+          isAdminSession || resolvedUsed === 0
+            ? 'AI Video ready (Admin Unlimited Credits).'
+            : `AI Video ready! ${resolvedUsed} Credits deducted.`
+        );
         setIsProcessing(false);
         return;
       }
@@ -308,7 +374,7 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
       if (toolId === 'ai_music_gen') {
         const { ok, data, error } = await safeFetchJson('/api/ai/music', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authHeaders,
           body: JSON.stringify({
             ...baseAuthPayload,
             prompt,
@@ -353,7 +419,7 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
       if (toolId === 'ai_voice_gen') {
         const { ok, data, error } = await safeFetchJson('/api/ai/tts', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authHeaders,
           body: JSON.stringify({
             ...baseAuthPayload,
             text: prompt,
@@ -428,7 +494,7 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
       if (toolId === 'ai_auto_captions' || toolId === 'ai_transcribe') {
         const { ok, data, error } = await safeFetchJson('/api/ai/transcribe', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authHeaders,
           body: JSON.stringify({
             ...baseAuthPayload,
             audioBase64: uploadedAudioBase64,
@@ -498,7 +564,7 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
         };
         const { ok, data, error } = await safeFetchJson('/api/ai/image', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authHeaders,
           body: JSON.stringify({
             ...baseAuthPayload,
             prompt,
@@ -583,7 +649,7 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
 
       const { ok, data, error } = await safeFetchJson('/api/ai/content', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders,
         body: JSON.stringify({
           ...baseAuthPayload,
           tool: contentToolMap[toolId] || 'instagram_caption',
@@ -690,8 +756,14 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
             <div className="mt-4 flex flex-wrap items-center gap-3 text-xs font-semibold">
               <span className="flex items-center gap-1.5 bg-black/25 px-3 py-1.5 rounded-xl tabular-nums">
                 <Coins className="w-4 h-4 text-amber-400" />
-                Available Balance:{' '}
-                <span className="text-amber-300 font-bold">{user.aiCreditsBalance} Credits</span>
+                {isAdminSession ? (
+                  <span className="text-emerald-300 font-bold">Admin Unlimited Credits</span>
+                ) : (
+                  <>
+                    Available Balance:{' '}
+                    <span className="text-amber-300 font-bold">{user.aiCreditsBalance} Credits</span>
+                  </>
+                )}
               </span>
             </div>
           </div>
@@ -790,26 +862,45 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
                   <Star className={`w-3.5 h-3.5 ${isFavourite ? 'fill-amber-400 text-amber-500' : ''}`} />
                 </button>
                 <span className="text-xs font-semibold text-slate-700 bg-slate-100 px-2.5 py-1.5 rounded-lg tabular-nums">
-                  Cost: <strong className="text-purple-700">{requiredCredits} Credits</strong>
+                  {isAdminSession ? (
+                    <strong className="text-emerald-700">Admin Unlimited</strong>
+                  ) : (
+                    <>
+                      Cost: <strong className="text-purple-700">{requiredCredits} Credits</strong>
+                    </>
+                  )}
                 </span>
               </div>
             </div>
 
             {errorMsg && (
-              <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs flex items-start gap-2.5">
-                {errorStatus === 'configuration_required' ? (
-                  <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
-                ) : (
-                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />
-                )}
-                <div className="space-y-0.5">
-                  <p className="font-bold uppercase text-[10px] tracking-wider">
-                    {errorStatus === 'configuration_required'
-                      ? 'Configuration Required'
-                      : 'API Error • Credits Protected'}
-                  </p>
-                  <p>{errorMsg}</p>
+              <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  {errorStatus === 'configuration_required' ? (
+                    <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+                  ) : (
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />
+                  )}
+                  <div className="space-y-0.5">
+                    <p className="font-bold uppercase text-[10px] tracking-wider">
+                      {errorStatus === 'configuration_required'
+                        ? 'Configuration Required'
+                        : errorStatus === 'insufficient_credits'
+                        ? 'Subscription or Credits Required'
+                        : 'API Error • Credits Protected'}
+                    </p>
+                    <p>{errorMsg}</p>
+                  </div>
                 </div>
+                {!isAdminSession && user.aiCreditsBalance <= 0 && onNavigate && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('pricing')}
+                    className="px-3.5 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs shrink-0"
+                  >
+                    Upgrade Plan / Buy Credits
+                  </button>
+                )}
               </div>
             )}
 
@@ -980,7 +1071,9 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
               ) : (
                 <>
                   <Sparkles className="w-4 h-4" />
-                  Generate & Auto-Save ({requiredCredits} Credits)
+                  {isAdminSession
+                    ? 'Generate & Auto-Save (Admin Unlimited)'
+                    : `Generate & Auto-Save (${requiredCredits} Credits)`}
                 </>
               )}
             </button>

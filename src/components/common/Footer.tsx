@@ -23,12 +23,14 @@ export const Footer: React.FC<FooterProps> = ({ onNavigate }) => {
           <div className="lg:col-span-2 space-y-4">
             <div
               onClick={() => onNavigate('home')}
-              className="inline-flex items-center bg-white rounded-xl px-3.5 py-2 border border-[#4A6424]/30 shadow-sm cursor-pointer group"
+              className="inline-flex items-center justify-center rounded-full bg-white/95 p-2 shadow-[0_0_24px_rgba(139,92,246,0.35)] hover:shadow-[0_0_32px_rgba(236,72,153,0.45)] ring-1 ring-purple-400/40 cursor-pointer group transition-all duration-300"
             >
               <img
                 src={VIZORA_LOGO_URL}
-                alt="Vizora Creative Studio"
-                className="h-10 sm:h-11 w-auto object-contain group-hover:scale-[1.02] transition-transform"
+                alt="Vizora Creativity Studio"
+                loading="lazy"
+                decoding="async"
+                className="h-14 sm:h-16 w-auto object-contain vizora-logo-hover-glow"
               />
             </div>
             <p className="text-sm text-slate-400 max-w-sm leading-relaxed">
@@ -84,7 +86,7 @@ export const Footer: React.FC<FooterProps> = ({ onNavigate }) => {
                   onClick={() => onNavigate('voice-studio')}
                   className="hover:text-purple-400 transition-colors"
                 >
-                  ElevenLabs AI Voice Studio
+                  AI Voice & Music Studio
                 </button>
               </li>
               <li>
@@ -92,7 +94,7 @@ export const Footer: React.FC<FooterProps> = ({ onNavigate }) => {
                   onClick={() => onNavigate('photo-editor')}
                   className="hover:text-blue-400 transition-colors"
                 >
-                  AI Photo & Image Studio
+                  Photoshop-Style Photo Studio
                 </button>
               </li>
               <li>

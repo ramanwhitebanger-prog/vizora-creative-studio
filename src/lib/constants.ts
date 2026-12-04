@@ -8,7 +8,7 @@ import {
 } from '../types';
 
 export const VIZORA_LOGO_URL =
-  '/assets/aistudio/Vizora_Creative_Studio_Logo_e0fba920.png';
+  '/assets/aistudio/file_0000000095288212a0e5dd0b02b15be6_a6cc95ae.png';
 
 export const BUSINESS_SUPPORT = {
   name: 'Vizora Creative Studio',
@@ -94,14 +94,12 @@ export const VIDEO_LUT_PRESETS = [
   { id: 'luxury_gold', label: 'Luxury Jewellery', filter: 'contrast(1.15) brightness(1.04) sepia(0.14) saturate(1.25)' },
 ];
 
-export const VOICE_LIBRARY_CATEGORIES = [
-  'All Voices',
-  'Hindi Narrative',
-  'English Studio',
-  'Commercial & Ad',
-  'Podcast & Documentary',
-  'Reels & Youth',
-  'Cloned Voices',
+export const VOICE_STUDIO_PRESETS = [
+  'Kore',
+  'Aoede',
+  'Charon',
+  'Fenrir',
+  'Puck',
 ];
 
 export const DESIGN_TEMPLATES: DesignTemplate[] = [
@@ -311,15 +309,15 @@ export const INITIAL_PLANS: SubscriptionPlan[] = [
     durationMonths: 12,
     durationLabel: 'Free Forever',
     monthlyEquivalentINR: 0,
-    aiCreditsPerMonth: 5,
+    aiCreditsPerMonth: 20,
     storageGB: 0.5,
     exportQuality: '720p',
     enabled: true,
     buttonLabel: 'Get Started Free',
     features: [
-      'Basic design, photo & video editing',
-      'Basic audio trim & volume',
-      '5 AI Credits per month',
+      '20 Free AI Credits upon first signup',
+      'Design Studio, Photoshop-Style Photo & Video Editing',
+      'Basic audio trim, merge & volume studio',
       '500 MB secure cloud storage',
       '720p HD manual exports (Free)',
       'Standard community support',
@@ -339,8 +337,8 @@ export const INITIAL_PLANS: SubscriptionPlan[] = [
     buttonLabel: 'Upgrade Now',
     features: [
       'Full Design Studio + Multi-track Video',
-      'Advanced photo editor & LUT grades',
-      'AI Voice Studio & Sound Effects',
+      'Photoshop-style layer photo editor & LUT grades',
+      'AI Voice, Dialogue & Lyria Music Studio',
       '100 AI Credits per month',
       '5 GB secure cloud storage',
       '1080p Full HD exports',
@@ -367,7 +365,7 @@ export const INITIAL_PLANS: SubscriptionPlan[] = [
       '1080p Full HD exports with no watermark',
       'AI Background Remover & Design Handoff',
       'AI Auto Captions (Hindi & English)',
-      'ElevenLabs AI Voice & SFX Studio',
+      'Gemini AI Voice, Dialogue & Lyria Music Studio',
       'Priority WhatsApp & phone support',
     ],
   },
@@ -390,7 +388,7 @@ export const INITIAL_PLANS: SubscriptionPlan[] = [
       '25 GB secure cloud storage',
       '4K Ultra HD & 1080p 60fps export',
       'AI Creative Assistant Campaign Builder',
-      'ElevenLabs Voice Cloning & Dubbing',
+      'Multi-Speaker AI Dialogue & Speech-to-Text Studio',
       'Dedicated VIP payment & account manager',
       'Direct WhatsApp helpline (+91 7015090945)',
     ],
@@ -405,7 +403,7 @@ export const INITIAL_ADMIN_SETTINGS: AdminSettings = {
   razorpayKeyId: 'rzp_live_vizora_production',
   testMode: true,
   announcementBanner:
-    'Canva-style Design Studio, CapCut Multi-Track Video Studio, ElevenLabs AI Voice Studio & AI Creative Assistant are now live.',
+    '20 Free Signup Credits Active • Canva-style Design Studio, Photoshop-Style Photo Studio, CapCut Multi-Track Video Studio & Gemini Voice/Music Studio are live.',
   creditCosts: {
     bgRemover: 2,
     photoEnhancer: 1,
@@ -415,9 +413,6 @@ export const INITIAL_ADMIN_SETTINGS: AdminSettings = {
     voiceGenerator: 2,
     contentWriter: 1,
     audioCleanup: 1,
-    sfxGenerator: 2,
-    voiceClone: 5,
-    aiDubbing: 6,
     aiMusic: 4,
     aiVideo: 8,
   },
@@ -565,43 +560,16 @@ export const INITIAL_AI_TOOLS: AIToolSetting[] = [
     enabled: true,
     creditCost: 2,
     providerId: 'gemini_tts',
-    description: 'Natural Male/Female studio voiceovers with tone styles.',
+    description: 'Natural Male/Female studio voiceovers with tone styles via Gemini Speech.',
   },
   {
-    toolId: 'elevenlabs_tts',
-    toolName: 'ElevenLabs Ultra-Realistic TTS',
+    toolId: 'ai_dialogue_gen',
+    toolName: 'AI Multi-Speaker Dialogue (Podcast/Ad)',
     category: 'audio',
     enabled: true,
     creditCost: 3,
-    providerId: 'elevenlabs_tts',
-    description: 'Multilingual v2 neural voices with stability & style sliders.',
-  },
-  {
-    toolId: 'elevenlabs_sfx',
-    toolName: 'ElevenLabs Sound Effects Generator',
-    category: 'audio',
-    enabled: true,
-    creditCost: 2,
-    providerId: 'elevenlabs_sfx',
-    description: 'Text-to-SFX for whooshes, explosions, ambience & transitions.',
-  },
-  {
-    toolId: 'elevenlabs_clone',
-    toolName: 'ElevenLabs Instant Voice Cloning',
-    category: 'audio',
-    enabled: true,
-    creditCost: 5,
-    providerId: 'elevenlabs_clone',
-    description: 'Clone a voice from clean sample audio with explicit consent.',
-  },
-  {
-    toolId: 'elevenlabs_dubbing',
-    toolName: 'ElevenLabs AI Video Dubbing',
-    category: 'audio',
-    enabled: true,
-    creditCost: 6,
-    providerId: 'elevenlabs_tts',
-    description: 'Translate and dub video/audio tracks across languages.',
+    providerId: 'gemini_tts',
+    description: 'Two-speaker conversational audio powered by Gemini Multi-Speaker TTS.',
   },
   {
     toolId: 'ai_music_gen',
@@ -751,33 +719,6 @@ export const INITIAL_AI_PROVIDERS: AIProviderConfig[] = [
     endpointNote: 'Requires billing-enabled GEMINI_API_KEY',
   },
   {
-    providerId: 'elevenlabs_tts',
-    displayName: 'ElevenLabs Voice, STS & Dubbing API',
-    capability: 'speech',
-    modelName: 'eleven_multilingual_v2',
-    enabled: true,
-    status: 'configuration_required',
-    endpointNote: 'Server-side via ELEVENLABS_API_KEY',
-  },
-  {
-    providerId: 'elevenlabs_sfx',
-    displayName: 'ElevenLabs Sound Effects Engine',
-    capability: 'sfx',
-    modelName: 'elevenlabs_sound_generation_v1',
-    enabled: true,
-    status: 'configuration_required',
-    endpointNote: 'Server-side via ELEVENLABS_API_KEY',
-  },
-  {
-    providerId: 'elevenlabs_clone',
-    displayName: 'ElevenLabs Instant Voice Cloning',
-    capability: 'voice_clone',
-    modelName: 'elevenlabs_ivc',
-    enabled: true,
-    status: 'configuration_required',
-    endpointNote: 'Consent-verified IVC via ELEVENLABS_API_KEY',
-  },
-  {
     providerId: 'bg_removal_engine',
     displayName: 'Background Removal Engine',
     capability: 'bg_removal',
@@ -853,25 +794,29 @@ export const DEFAULT_TEMPLATES: SavedTemplate[] = [
 ];
 
 export const SUPABASE_SQL_SCHEMA = `-- ============================================================================
--- VIZORA CREATIVE STUDIO - COMPLETE SUPABASE SCHEMA (001 + 002 + 003 + 004)
+-- VIZORA CREATIVE STUDIO - COMPLETE SUPABASE SCHEMA (001 through 006)
 -- Execute in Supabase Dashboard > SQL Editor:
 --   1. /supabase/migrations/001_vizora_schema.sql
 --   2. /supabase/migrations/002_creative_studios.sql
 --   3. /supabase/migrations/003_admin_sql.sql
 --   4. /supabase/migrations/004_orders_enquiries_media.sql
+--   5. /supabase/migrations/005_admin_auth_rbac.sql
+--   6. /supabase/migrations/006_credits_plans_rbac.sql
 -- ============================================================================
 
 CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
 -- Migration 001 (Core): profiles, user_roles, projects, generation_history,
---   uploaded_files, generated_media, credit_wallets, credit_transactions,
+--   uploaded_files, generated_media, credit_wallets (20 free credits), credit_transactions,
 --   subscriptions, payments, ai_tool_settings, ai_provider_settings,
 --   notifications, support_tickets, system_settings.
 
 -- Migration 002 (Creative Studios): design_projects, video_projects,
---   audio_projects, media_library, design_templates, generated_audio,
+--   audio_projects, media_library, design_templates, generated_audio (gemini/lyria),
 --   generated_videos, export_history, provider_usage_logs, user_credits view.
 
 -- Migration 004 (Orders, Enquiries & Storage): orders, enquiries, media_files,
 --   users view, verified RLS & vizora-media Storage bucket policies.
+
+-- Migration 005 & 006: Admin RBAC bootstrap + Atomic Idempotent Credit RPCs + Subscription Plans.
 `;

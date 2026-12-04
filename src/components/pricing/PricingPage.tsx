@@ -29,7 +29,7 @@ export const PricingPage: React.FC<PricingPageProps> = ({ onSelectPlan, onOpenSu
     { feature: 'Browser Video Timeline Editor', free: 'Basic Trimming', pro3m: 'Multi-Track (1080p)', pro6m: 'Full Pro Timeline', pro12m: 'VIP High-Bitrate' },
     { feature: 'Canvas Photo Editor & Filters', free: 'Standard Filters', pro3m: 'Curves & Retouch', pro6m: 'All Filter Presets', pro12m: 'Raw WebP/PNG Studio' },
     { feature: 'Audio Waveform Editor', free: 'Basic Volume', pro3m: 'Noise Filter + Fade', pro6m: 'Studio Noise Gate', pro12m: 'Master WAV Export' },
-    { feature: 'Monthly AI Credits Wallet', free: '5 Credits', pro3m: '100 Credits', pro6m: '150 Credits', pro12m: '250 Credits' },
+    { feature: 'Monthly AI Credits Wallet', free: '20 Free Credits', pro3m: '100 Credits', pro6m: '150 Credits', pro12m: '250 Credits' },
     { feature: 'Secure Cloud Storage', free: '500 MB', pro3m: '5 GB', pro6m: '10 GB', pro12m: '25 GB' },
     { feature: 'Export Quality Resolution', free: '720p HD', pro3m: '1080p Full HD', pro6m: '1080p Full HD', pro12m: '1080p 60fps HQ' },
     { feature: 'AI Background Removal', free: 'Limited', pro3m: 'Included', pro6m: 'Unlimited Fast', pro12m: 'Priority VIP Queue' },

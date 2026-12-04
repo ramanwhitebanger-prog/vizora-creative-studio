@@ -25,7 +25,6 @@ import {
   SubscriptionPlan,
   SupportTicket,
   User,
-  VoiceCloneRecord,
 } from '../types';
 import {
   DEFAULT_AVATARS,
@@ -36,7 +35,7 @@ import {
   INITIAL_PLANS,
   SAMPLE_MEDIA,
 } from './constants';
-import { getSupabaseClient } from './supabaseClient';
+import { getSupabaseAccessToken, getSupabaseClient } from './supabaseClient';
 import {
   deleteMediaFileFromSupabase,
   deleteProjectFromSupabase,
@@ -83,6 +82,28 @@ export function setAdminAuthToken(token: string | null): void {
   window.dispatchEvent(new Event('vizora_store_update'));
 }
 
+export function generateRequestId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `req_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export async function getRequestAuthHeaders(includeJson = true): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {};
+  if (includeJson) headers['Content-Type'] = 'application/json';
+  const adminToken = getAdminAuthToken();
+  if (adminToken) {
+    headers.Authorization = `Bearer ${adminToken}`;
+    return headers;
+  }
+  const supaToken = await getSupabaseAccessToken().catch(() => null);
+  if (supaToken) {
+    headers.Authorization = `Bearer ${supaToken}`;
+  }
+  return headers;
+}
+
 const DEFAULT_CUSTOMER: User = {
   id: 'usr_c71289',
   name: 'Raman Creator',
@@ -93,7 +114,7 @@ const DEFAULT_CUSTOMER: User = {
   subscriptionPlanId: 'free',
   subscriptionStatus: 'active',
   subscriptionExpiry: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
-  aiCreditsBalance: 15,
+  aiCreditsBalance: 20,
   storageUsedMB: 48,
   phone: '+91 7015090945',
   status: 'active',
@@ -473,10 +494,13 @@ export const VizoraStore = {
   // AI Tools Config
   getAITools(): AIToolSetting[] {
     const stored = getLocalItem<AIToolSetting[]>(STORAGE_KEYS.AI_TOOLS, INITIAL_AI_TOOLS);
-    // Merge newly introduced default tools cleanly if missing from old cache
     const map = new Map<string, AIToolSetting>();
     INITIAL_AI_TOOLS.forEach((t) => map.set(t.toolId, t));
-    stored.forEach((t) => map.set(t.toolId, t));
+    stored.forEach((t) => {
+      if (t?.toolId && !t.toolId.startsWith('elevenlabs_')) {
+        map.set(t.toolId, t);
+      }
+    });
     return Array.from(map.values());
   },
 
@@ -600,12 +624,12 @@ export const VizoraStore = {
       {
         id: 'tx_seed_1',
         userId: user.id,
-        toolName: 'Starter Bonus',
-        amount: 15,
+        toolName: 'Welcome Free Credits',
+        amount: 20,
         type: 'monthly_refill',
         timestamp: new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString(),
-        balanceAfter: 15,
-        description: 'Initial AI Credit allocation for Vizora Studio',
+        balanceAfter: 20,
+        description: '20 Free Credits granted upon signup for Vizora Studio',
       },
     ]);
     return allUsersMode ? all : all.filter((t) => t.userId === user.id);
@@ -776,27 +800,6 @@ export const VizoraStore = {
     );
   },
 
-  // Cloned Voice Records (Ownership + Consent audit)
-  getVoiceClones(): VoiceCloneRecord[] {
-    const user = this.getUser();
-    const all = getLocalItem<VoiceCloneRecord[]>(STORAGE_KEYS.VOICE_CLONES, []);
-    return all.filter((v) => v.userId === user.id);
-  },
-
-  addVoiceClone(rec: VoiceCloneRecord): void {
-    const all = getLocalItem<VoiceCloneRecord[]>(STORAGE_KEYS.VOICE_CLONES, []);
-    all.unshift(rec);
-    setLocalItem(STORAGE_KEYS.VOICE_CLONES, all);
-  },
-
-  deleteVoiceClone(voiceId: string): void {
-    const all = getLocalItem<VoiceCloneRecord[]>(STORAGE_KEYS.VOICE_CLONES, []);
-    setLocalItem(
-      STORAGE_KEYS.VOICE_CLONES,
-      all.filter((v) => v.voiceId !== voiceId)
-    );
-  },
-
   // Generation History
   getGenerationHistory(allUsersMode = false): GenerationHistoryItem[] {
     const user = this.getUser();
@@ -855,8 +858,9 @@ export const VizoraStore = {
       {
         id: 'notif_1',
         userId: null,
-        title: 'Design, Video & AI Voice Studios Connected',
-        message: 'Create posters in Design Studio, generate ElevenLabs voices, and send assets directly to your Video timeline.',
+        title: 'Design, Photoshop-Style Photo & AI Voice Studios Live',
+        message:
+          'New accounts receive 20 free credits. Create layered designs, retouch photos, synthesize Gemini voices/dialogue & Lyria music, and edit multi-clip videos.',
         kind: 'announcement',
         isRead: false,
         createdAt: new Date(Date.now() - 3600 * 1000).toISOString(),
@@ -1261,7 +1265,7 @@ export const VizoraStore = {
         subscriptionPlanId: 'free',
         subscriptionStatus: 'active',
         subscriptionExpiry: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
-        aiCreditsBalance: 15,
+        aiCreditsBalance: 20,
         storageUsedMB: 0,
         status: 'active',
         emailVerified: extra?.emailVerified ?? true,
@@ -1307,7 +1311,7 @@ export const VizoraStore = {
       subscriptionPlanId: 'free',
       subscriptionStatus: 'active',
       subscriptionExpiry: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
-      aiCreditsBalance: 5,
+      aiCreditsBalance: 0,
       storageUsedMB: 0,
       status: 'active',
     };

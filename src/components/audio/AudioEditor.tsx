@@ -1,16 +1,18 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
-  Play,
-  Pause,
-  Scissors,
-  Download,
-  Save,
-  Sparkles,
-  RefreshCw,
-  Plus,
   Check,
+  Download,
+  Layers,
   Mic,
+  Pause,
+  Play,
+  Plus,
+  RefreshCw,
+  Save,
+  Scissors,
   Sliders,
+  Sparkles,
+  Trash2,
 } from 'lucide-react';
 import { AudioProject } from '../../types';
 import { SAMPLE_MEDIA } from '../../lib/constants';
@@ -18,6 +20,13 @@ import { useVizoraStore } from '../../lib/store';
 
 interface AudioEditorProps {
   initialProject?: AudioProject | null;
+}
+
+interface QueuedAudioClip {
+  id: string;
+  name: string;
+  url: string;
+  durationSec: number;
 }
 
 export const AudioEditor: React.FC<AudioEditorProps> = ({ initialProject }) => {
@@ -37,6 +46,9 @@ export const AudioEditor: React.FC<AudioEditorProps> = ({ initialProject }) => {
   const [projectTitle, setProjectTitle] = useState(
     initialProject?.title || 'Voiceover & Soundtrack Mix'
   );
+  const [queuedClips, setQueuedClips] = useState<QueuedAudioClip[]>([]);
+  const [exportFormat, setExportFormat] = useState<'wav' | 'webm' | 'ogg'>('wav');
+
   const [isPlaying, setIsPlaying] = useState(false);
   const [duration, setDuration] = useState(initialProject?.data?.duration || 25);
   const [currentTime, setCurrentTime] = useState(0);
@@ -87,6 +99,7 @@ export const AudioEditor: React.FC<AudioEditorProps> = ({ initialProject }) => {
         void audioContextRef.current.close();
       }
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [audioUrl]);
 
   const loadAndDecodeAudio = async (url: string) => {
@@ -101,16 +114,15 @@ export const AudioEditor: React.FC<AudioEditorProps> = ({ initialProject }) => {
       const decodedBuffer = await ctx.decodeAudioData(arrayBuffer);
       audioBufferRef.current = decodedBuffer;
 
-      const dur = Math.round(decodedBuffer.duration) || 10;
+      const dur = Math.max(1, Math.round(decodedBuffer.duration * 10) / 10);
       setDuration(dur);
       setCutStart(0);
       setCutEnd(dur);
       pauseOffsetRef.current = 0;
       setCurrentTime(0);
 
-      drawWaveform(decodedBuffer);
-    } catch (err) {
-      console.error('Error decoding audio:', err);
+      drawWaveform(decodedBuffer, 0, dur, dur);
+    } catch {
       generateSyntheticWaveform();
     }
   };
@@ -136,7 +148,12 @@ export const AudioEditor: React.FC<AudioEditorProps> = ({ initialProject }) => {
     ctx.stroke();
   };
 
-  const drawWaveform = (buffer: AudioBuffer) => {
+  const drawWaveform = (
+    buffer: AudioBuffer,
+    startSec = cutStart,
+    endSec = cutEnd,
+    totalDur = duration
+  ) => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
@@ -145,12 +162,11 @@ export const AudioEditor: React.FC<AudioEditorProps> = ({ initialProject }) => {
     const width = canvas.width;
     const height = canvas.height;
     ctx.clearRect(0, 0, width, height);
-
     ctx.fillStyle = '#090d16';
     ctx.fillRect(0, 0, width, height);
 
     const data = buffer.getChannelData(0);
-    const step = Math.ceil(data.length / width);
+    const step = Math.max(1, Math.ceil(data.length / width));
     const amp = height / 2;
 
     const gradient = ctx.createLinearGradient(0, 0, width, height);
@@ -164,6 +180,7 @@ export const AudioEditor: React.FC<AudioEditorProps> = ({ initialProject }) => {
       let max = -1.0;
       for (let j = 0; j < step; j++) {
         const datum = data[i * step + j];
+        if (datum === undefined) break;
         if (datum < min) min = datum;
         if (datum > max) max = datum;
       }
@@ -172,8 +189,8 @@ export const AudioEditor: React.FC<AudioEditorProps> = ({ initialProject }) => {
       ctx.fillRect(i, y1, 1, Math.max(1, y2 - y1));
     }
 
-    const startX = (cutStart / (duration || 1)) * width;
-    const endX = (cutEnd / (duration || 1)) * width;
+    const startX = (startSec / (totalDur || 1)) * width;
+    const endX = (endSec / (totalDur || 1)) * width;
     ctx.fillStyle = 'rgba(59, 130, 246, 0.2)';
     ctx.fillRect(startX, 0, Math.max(0, endX - startX), height);
 
@@ -188,19 +205,16 @@ export const AudioEditor: React.FC<AudioEditorProps> = ({ initialProject }) => {
   };
 
   const togglePlay = () => {
-    if (isPlaying) {
-      stopPlayback();
-    } else {
-      startPlayback();
-    }
+    if (isPlaying) stopPlayback();
+    else startPlayback();
   };
 
   const startPlayback = () => {
     const buffer = audioBufferRef.current;
     if (!buffer) return;
 
-    const ctx =
-      audioContextRef.current || new (window.AudioContext || (window as any).webkitAudioContext)();
+    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+    const ctx = audioContextRef.current || new AudioCtx();
     audioContextRef.current = ctx;
 
     if (ctx.state === 'suspended') {
@@ -271,9 +285,7 @@ export const AudioEditor: React.FC<AudioEditorProps> = ({ initialProject }) => {
     };
     animationFrameRef.current = requestAnimationFrame(updatePlayhead);
 
-    source.onended = () => {
-      setIsPlaying(false);
-    };
+    source.onended = () => setIsPlaying(false);
   };
 
   const stopPlayback = () => {
@@ -286,36 +298,160 @@ export const AudioEditor: React.FC<AudioEditorProps> = ({ initialProject }) => {
       }
       sourceNodeRef.current = null;
     }
-    if (animationFrameRef.current) {
-      cancelAnimationFrame(animationFrameRef.current);
-    }
+    if (animationFrameRef.current) cancelAnimationFrame(animationFrameRef.current);
     pauseOffsetRef.current = currentTime;
     setIsPlaying(false);
   };
 
-  const handleUploadAudio = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const url = URL.createObjectURL(file);
-    setAudioUrl(url);
-    setNotification(`Loaded audio track: ${file.name}!`);
+  const handleUploadMultipleAudio = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    if (files.length === 0) return;
+
+    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+    const tempCtx = new AudioCtx();
+
+    const added: QueuedAudioClip[] = [];
+    for (const file of files) {
+      const url = URL.createObjectURL(file);
+      let dur = 5;
+      try {
+        const buf = await tempCtx.decodeAudioData(await file.arrayBuffer());
+        dur = Math.round(buf.duration * 10) / 10;
+      } catch {
+        // fallback duration
+      }
+      added.push({
+        id: `aclip_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        name: file.name,
+        url,
+        durationSec: dur,
+      });
+    }
+    await tempCtx.close().catch(() => {});
+
+    setQueuedClips((prev) => [...prev, ...added]);
+    if (added[0]) {
+      setAudioUrl(added[0].url);
+    }
+    setNotification(`Added ${added.length} audio clip(s) to studio queue!`);
   };
 
-  const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const clickX = e.clientX - rect.left;
-    const clickedTime = (clickX / rect.width) * duration;
-    setCurrentTime(clickedTime);
-    pauseOffsetRef.current = clickedTime;
-    if (isPlaying) {
-      stopPlayback();
-      setTimeout(startPlayback, 50);
+  const handleMergeQueuedClips = async () => {
+    if (queuedClips.length < 2) {
+      setNotification('Add at least 2 audio files to merge.');
+      return;
+    }
+
+    setIsExporting(true);
+    setNotification('Merging audio tracks cleanly...');
+    try {
+      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+      const ctx = audioContextRef.current || new AudioCtx();
+      audioContextRef.current = ctx;
+
+      const decodedList: AudioBuffer[] = [];
+      for (const clip of queuedClips) {
+        const resp = await fetch(clip.url);
+        const ab = await resp.arrayBuffer();
+        const buf = await ctx.decodeAudioData(ab);
+        decodedList.push(buf);
+      }
+
+      const sampleRate = decodedList[0].sampleRate;
+      const channels = Math.max(...decodedList.map((b) => b.numberOfChannels));
+      const totalLength = decodedList.reduce((acc, b) => acc + b.length, 0);
+      const mergedBuffer = ctx.createBuffer(channels, totalLength, sampleRate);
+
+      let offset = 0;
+      for (const buf of decodedList) {
+        for (let ch = 0; ch < channels; ch++) {
+          const srcData = buf.getChannelData(Math.min(ch, buf.numberOfChannels - 1));
+          mergedBuffer.getChannelData(ch).set(srcData, offset);
+        }
+        offset += buf.length;
+      }
+
+      audioBufferRef.current = mergedBuffer;
+      const dur = Math.round(mergedBuffer.duration * 10) / 10;
+      setDuration(dur);
+      setCutStart(0);
+      setCutEnd(dur);
+      setCurrentTime(0);
+      drawWaveform(mergedBuffer, 0, dur, dur);
+
+      const wavAb = encodeAudioBufferToWav(mergedBuffer);
+      const mergedBlob = new Blob([wavAb], { type: 'audio/wav' });
+      const mergedUrl = URL.createObjectURL(mergedBlob);
+      setAudioUrl(mergedUrl);
+      setNotification(`Merged ${queuedClips.length} tracks into ${dur}s master timeline!`);
+    } catch (err: any) {
+      setNotification(err?.message || 'Failed to merge selected clips.');
+    } finally {
+      setIsExporting(false);
     }
   };
 
-  const handleExportWAV = () => {
+  const renderProcessedBufferOffline = async (buffer: AudioBuffer): Promise<AudioBuffer> => {
+    const trimDuration = Math.max(0.2, cutEnd - cutStart);
+    const outDuration = Math.max(0.2, trimDuration / speed);
+    const numChannels = buffer.numberOfChannels;
+    const sampleRate = buffer.sampleRate;
+
+    const offline = new OfflineAudioContext(
+      numChannels,
+      Math.ceil(outDuration * sampleRate),
+      sampleRate
+    );
+    const src = offline.createBufferSource();
+    src.buffer = buffer;
+    src.playbackRate.value = speed;
+
+    let node: AudioNode = src;
+    if (noiseReduction) {
+      const hp = offline.createBiquadFilter();
+      hp.type = 'highpass';
+      hp.frequency.value = 90;
+      const lp = offline.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = 9500;
+      node.connect(hp);
+      hp.connect(lp);
+      node = lp;
+    }
+    if (voiceEnhancement) {
+      const presence = offline.createBiquadFilter();
+      presence.type = 'peaking';
+      presence.frequency.value = 3200;
+      presence.gain.value = 4.5;
+      node.connect(presence);
+      node = presence;
+    }
+    if (normalizeAudio) {
+      const comp = offline.createDynamicsCompressor();
+      comp.threshold.value = -20;
+      comp.ratio.value = 4;
+      node.connect(comp);
+      node = comp;
+    }
+
+    const gain = offline.createGain();
+    gain.gain.setValueAtTime(fadeInSec > 0 ? 0.001 : volume, 0);
+    if (fadeInSec > 0) {
+      gain.gain.linearRampToValueAtTime(volume, Math.min(outDuration * 0.45, fadeInSec));
+    }
+    if (fadeOutSec > 0) {
+      const fadeStart = Math.max(0, outDuration - Math.min(outDuration * 0.45, fadeOutSec));
+      gain.gain.setValueAtTime(volume, fadeStart);
+      gain.gain.linearRampToValueAtTime(0.001, outDuration);
+    }
+    node.connect(gain);
+    gain.connect(offline.destination);
+
+    src.start(0, cutStart, trimDuration);
+    return await offline.startRendering();
+  };
+
+  const handleExportMaster = async () => {
     const buffer = audioBufferRef.current;
     if (!buffer) {
       setNotification('No audio buffer available to export.');
@@ -323,88 +459,100 @@ export const AudioEditor: React.FC<AudioEditorProps> = ({ initialProject }) => {
     }
 
     setIsExporting(true);
-    setNotification('Rendering studio-grade WAV file with DSP enhancements...');
+    setNotification(`Rendering studio DSP ${exportFormat.toUpperCase()} master via OfflineAudioContext...`);
 
-    setTimeout(() => {
-      const sampleRate = buffer.sampleRate;
-      const startSample = Math.floor(cutStart * sampleRate);
-      const endSample = Math.floor(cutEnd * sampleRate);
-      const length = Math.max(1, endSample - startSample);
+    try {
+      const rendered = await renderProcessedBufferOffline(buffer);
+      let finalBlob: Blob;
+      let ext = exportFormat;
 
-      const numChannels = buffer.numberOfChannels;
-      const wavBuffer = createWavFile(
-        buffer,
-        startSample,
-        length,
-        numChannels,
-        volume,
-        fadeInSec,
-        fadeOutSec,
-        normalizeAudio
-      );
-      const blob = new Blob([wavBuffer], { type: 'audio/wav' });
-      const downloadUrl = URL.createObjectURL(blob);
+      if (exportFormat === 'wav') {
+        finalBlob = new Blob([encodeAudioBufferToWav(rendered)], { type: 'audio/wav' });
+      } else {
+        const mimeCandidate =
+          exportFormat === 'ogg'
+            ? MediaRecorder.isTypeSupported('audio/ogg;codecs=opus')
+              ? 'audio/ogg;codecs=opus'
+              : 'audio/webm;codecs=opus'
+            : 'audio/webm;codecs=opus';
+        if (!MediaRecorder.isTypeSupported(mimeCandidate)) {
+          finalBlob = new Blob([encodeAudioBufferToWav(rendered)], { type: 'audio/wav' });
+          ext = 'wav';
+        } else {
+          finalBlob = await encodeAudioBufferViaMediaRecorder(rendered, mimeCandidate);
+          if (mimeCandidate.includes('webm')) ext = 'webm';
+        }
+      }
 
+      const downloadUrl = URL.createObjectURL(finalBlob);
       const a = document.createElement('a');
       a.href = downloadUrl;
-      a.download = `${projectTitle.toLowerCase().replace(/\s+/g, '_')}_master.wav`;
+      a.download = `${projectTitle.toLowerCase().replace(/\s+/g, '_')}_master.${ext}`;
       a.click();
 
       store.addExport({
         id: `exp_${Date.now()}`,
         userId: user.id,
         projectId,
-        title: `${projectTitle} (WAV Master)`,
-        fileFormat: 'WAV',
-        fileSizeMB: Math.round((blob.size / (1024 * 1024)) * 10) / 10 || 4.2,
+        title: `${projectTitle} (${ext.toUpperCase()} Master)`,
+        fileFormat: ext.toUpperCase(),
+        fileSizeMB: Math.round((finalBlob.size / (1024 * 1024)) * 10) / 10 || 1.2,
         downloadUrl,
         projectType: 'audio',
         exportedAt: new Date().toISOString(),
       });
 
-      store.addGenerationHistory({
-        id: `gen_${Date.now()}`,
-        userId: user.id,
-        projectId,
-        projectName: projectTitle,
-        projectType: 'audio',
-        toolId: 'audio_editor',
-        toolName: 'Audio Studio Master WAV',
-        prompt: `Trim ${cutStart.toFixed(1)}s–${cutEnd.toFixed(1)}s, Voice Boost: ${voiceEnhancement}`,
-        previewUrl: downloadUrl,
-        status: 'completed',
-        usedCredits: 0,
-        createdAt: new Date().toISOString(),
-      });
-
+      setNotification(`${ext.toUpperCase()} master exported and saved to Dashboard!`);
+    } catch (err: any) {
+      setNotification(err?.message || 'Audio export failed.');
+    } finally {
       setIsExporting(false);
-      setNotification('WAV file exported and saved to Dashboard!');
-    }, 300);
+    }
   };
 
-  const createWavFile = (
-    buffer: AudioBuffer,
-    start: number,
-    len: number,
-    numChannels: number,
-    vol: number,
-    fIn: number,
-    fOut: number,
-    normalize: boolean
-  ) => {
+  const encodeAudioBufferViaMediaRecorder = (buffer: AudioBuffer, mimeType: string): Promise<Blob> =>
+    new Promise((resolve) => {
+      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+      const ctx = new AudioCtx();
+      const dest = ctx.createMediaStreamDestination();
+      const src = ctx.createBufferSource();
+      src.buffer = buffer;
+      src.connect(dest);
+
+      const chunks: Blob[] = [];
+      const rec = new MediaRecorder(dest.stream, { mimeType });
+      rec.ondataavailable = (ev) => {
+        if (ev.data.size > 0) chunks.push(ev.data);
+      };
+      rec.onstop = () => {
+        void ctx.close();
+        resolve(new Blob(chunks, { type: mimeType }));
+      };
+      rec.start();
+      src.start(0);
+      src.onended = () => {
+        if (rec.state !== 'inactive') rec.stop();
+      };
+    });
+
+  const encodeAudioBufferToWav = (buffer: AudioBuffer) => {
+    const numChannels = buffer.numberOfChannels;
+    const len = buffer.length;
     const bytesPerSample = 2;
     const blockAlign = numChannels * bytesPerSample;
     const byteRate = buffer.sampleRate * blockAlign;
     const dataSize = len * blockAlign;
-    const wavSize = 44 + dataSize;
-
-    const arrayBuffer = new ArrayBuffer(wavSize);
+    const arrayBuffer = new ArrayBuffer(44 + dataSize);
     const view = new DataView(arrayBuffer);
 
-    writeString(view, 0, 'RIFF');
+    const writeStr = (off: number, str: string) => {
+      for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i));
+    };
+
+    writeStr(0, 'RIFF');
     view.setUint32(4, 36 + dataSize, true);
-    writeString(view, 8, 'WAVE');
-    writeString(view, 12, 'fmt ');
+    writeStr(8, 'WAVE');
+    writeStr(12, 'fmt ');
     view.setUint32(16, 16, true);
     view.setUint16(20, 1, true);
     view.setUint16(22, numChannels, true);
@@ -412,50 +560,30 @@ export const AudioEditor: React.FC<AudioEditorProps> = ({ initialProject }) => {
     view.setUint32(28, byteRate, true);
     view.setUint16(32, blockAlign, true);
     view.setUint16(34, 16, true);
-    writeString(view, 36, 'data');
+    writeStr(36, 'data');
     view.setUint32(40, dataSize, true);
 
-    const channels: Float32Array[] = [];
-    let peak = 0.01;
-    for (let c = 0; c < numChannels; c++) {
-      const ch = buffer.getChannelData(c);
-      channels.push(ch);
-      if (normalize) {
-        for (let i = 0; i < len; i++) {
-          const v = Math.abs(ch[start + i] || 0);
-          if (v > peak) peak = v;
-        }
-      }
-    }
-
-    const normFactor = normalize ? Math.min(2.0, 0.92 / peak) : 1.0;
     let offset = 44;
-    const fadeInSamples = fIn * buffer.sampleRate;
-    const fadeOutSamples = fOut * buffer.sampleRate;
-
     for (let i = 0; i < len; i++) {
-      let envelope = 1.0;
-      if (i < fadeInSamples && fadeInSamples > 0) {
-        envelope = i / fadeInSamples;
-      } else if (i > len - fadeOutSamples && fadeOutSamples > 0) {
-        envelope = (len - i) / fadeOutSamples;
-      }
-
       for (let c = 0; c < numChannels; c++) {
-        let sample = (channels[c][start + i] || 0) * vol * normFactor * envelope;
-        sample = Math.max(-1, Math.min(1, sample));
-        const int16 = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
-        view.setInt16(offset, int16, true);
+        const sample = Math.max(-1, Math.min(1, buffer.getChannelData(c)[i] || 0));
+        view.setInt16(offset, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
         offset += 2;
       }
     }
-
     return arrayBuffer;
   };
 
-  const writeString = (view: DataView, offset: number, str: string) => {
-    for (let i = 0; i < str.length; i++) {
-      view.setUint8(offset + i, str.charCodeAt(i));
+  const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const clickedTime = ((e.clientX - rect.left) / rect.width) * duration;
+    setCurrentTime(clickedTime);
+    pauseOffsetRef.current = clickedTime;
+    if (isPlaying) {
+      stopPlayback();
+      setTimeout(startPlayback, 50);
     }
   };
 
@@ -511,39 +639,37 @@ export const AudioEditor: React.FC<AudioEditorProps> = ({ initialProject }) => {
                 className="font-extrabold text-slate-900 text-base sm:text-lg border-b border-transparent hover:border-slate-300 focus:border-emerald-500 focus:outline-none"
               />
               <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200">
-                WAV / MP3 Studio
+                Multi-Track Merge + Converter
               </span>
             </div>
             <p className="text-xs text-slate-500">
-              Waveform trimming, studio noise filter, voice boost, fade in/out, and WAV mastering
+              Waveform trimming, track merging, OfflineAudioContext DSP mastering & WAV/WebM/OGG converter
             </p>
           </div>
         </div>
 
         <div className="flex items-center gap-2 flex-wrap justify-end">
-          <button
-            onClick={handleSaveProject}
-            className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold flex items-center gap-1.5"
+          <select
+            value={exportFormat}
+            onChange={(e) => setExportFormat(e.target.value as any)}
+            className="px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs font-bold"
           >
-            <Save className="w-4 h-4 text-slate-600" />
-            Save Project
+            <option value="wav">WAV (PCM Lossless)</option>
+            <option value="webm">WebM (Opus)</option>
+            <option value="ogg">OGG (Opus)</option>
+          </select>
+
+          <button onClick={handleSaveProject} className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold flex items-center gap-1.5">
+            <Save className="w-4 h-4 text-slate-600" /> Save Project
           </button>
+
           <button
-            onClick={handleExportWAV}
+            onClick={() => void handleExportMaster()}
             disabled={isExporting}
             className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-md shadow-emerald-500/20 flex items-center gap-2 disabled:opacity-50"
           >
-            {isExporting ? (
-              <>
-                <RefreshCw className="w-4 h-4 animate-spin" />
-                Processing Master...
-              </>
-            ) : (
-              <>
-                <Download className="w-4 h-4" />
-                Export WAV Audio
-              </>
-            )}
+            {isExporting ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+            Export {exportFormat.toUpperCase()}
           </button>
         </div>
       </div>
@@ -556,92 +682,99 @@ export const AudioEditor: React.FC<AudioEditorProps> = ({ initialProject }) => {
                 Timecode: {currentTime.toFixed(2)}s / {duration}s
               </span>
               <span className="font-bold text-emerald-400 uppercase tracking-widest text-[10px]">
-                Web Audio DSP Waveform
+                OfflineAudioContext DSP Waveform
               </span>
             </div>
 
             <div className="relative rounded-xl overflow-hidden border border-slate-800">
-              <canvas
-                ref={canvasRef}
-                width={800}
-                height={220}
-                onClick={handleCanvasClick}
-                className="w-full h-48 cursor-pointer"
-              />
-
-              <div
-                style={{ left: `${(currentTime / (duration || 1)) * 100}%` }}
-                className="absolute top-0 bottom-0 w-0.5 bg-amber-400 shadow-md shadow-amber-400/50 pointer-events-none"
-              >
+              <canvas ref={canvasRef} width={800} height={220} onClick={handleCanvasClick} className="w-full h-48 cursor-pointer" />
+              <div style={{ left: `${(currentTime / (duration || 1)) * 100}%` }} className="absolute top-0 bottom-0 w-0.5 bg-amber-400 shadow-md pointer-events-none">
                 <div className="w-2.5 h-2.5 rounded-full bg-amber-400 -ml-1 -mt-0.5" />
               </div>
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
               <div className="flex items-center gap-3">
-                <button
-                  onClick={togglePlay}
-                  className="w-11 h-11 rounded-full bg-emerald-600 hover:bg-emerald-500 text-white flex items-center justify-center shadow-lg transition-transform active:scale-95"
-                >
-                  {isPlaying ? (
-                    <Pause className="w-5 h-5 fill-white" />
-                  ) : (
-                    <Play className="w-5 h-5 fill-white ml-0.5" />
-                  )}
+                <button onClick={togglePlay} className="w-11 h-11 rounded-full bg-emerald-600 hover:bg-emerald-500 text-white flex items-center justify-center shadow-lg">
+                  {isPlaying ? <Pause className="w-5 h-5 fill-white" /> : <Play className="w-5 h-5 fill-white ml-0.5" />}
                 </button>
-                <span className="text-white text-xs font-semibold">
-                  {isPlaying ? 'Playing Selection' : 'Paused'}
-                </span>
+                <span className="text-white text-xs font-semibold">{isPlaying ? 'Playing Selection' : 'Paused'}</span>
               </div>
 
               <div className="flex items-center gap-2">
                 <button
                   onClick={() => {
                     setCutStart(Math.max(0, currentTime));
-                    if (audioBufferRef.current) drawWaveform(audioBufferRef.current);
-                    setNotification(`Cut start set to ${currentTime.toFixed(1)}s`);
+                    if (audioBufferRef.current) drawWaveform(audioBufferRef.current, Math.max(0, currentTime), cutEnd, duration);
                   }}
                   className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold border border-slate-700 flex items-center gap-1 tabular-nums"
                 >
-                  <Scissors className="w-3.5 h-3.5 text-blue-400" />
-                  Set Start [{cutStart.toFixed(1)}s]
+                  <Scissors className="w-3.5 h-3.5 text-blue-400" /> Set Start [{cutStart.toFixed(1)}s]
                 </button>
                 <button
                   onClick={() => {
                     setCutEnd(Math.min(duration, currentTime));
-                    if (audioBufferRef.current) drawWaveform(audioBufferRef.current);
-                    setNotification(`Cut end set to ${currentTime.toFixed(1)}s`);
+                    if (audioBufferRef.current) drawWaveform(audioBufferRef.current, cutStart, Math.min(duration, currentTime), duration);
                   }}
                   className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold border border-slate-700 flex items-center gap-1 tabular-nums"
                 >
-                  <Scissors className="w-3.5 h-3.5 text-rose-400" />
-                  Set End [{cutEnd.toFixed(1)}s]
+                  <Scissors className="w-3.5 h-3.5 text-rose-400" /> Set End [{cutEnd.toFixed(1)}s]
                 </button>
               </div>
             </div>
           </div>
 
-          <div className="bg-white rounded-2xl p-4 shadow-xs border border-slate-200 flex items-center justify-between gap-4">
-            <div className="flex items-center gap-2.5">
-              <Mic className="w-5 h-5 text-emerald-600" />
-              <div>
-                <p className="text-xs font-bold text-slate-800">Load Your Audio Track</p>
-                <p className="text-[11px] text-slate-500">Supports MP3, WAV, AAC, and OGG formats</p>
+          {/* Multi-Track Merger Queue */}
+          <div className="bg-white rounded-2xl p-5 shadow-xs border border-slate-200 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <Layers className="w-5 h-5 text-emerald-600" />
+                <div>
+                  <p className="text-xs font-bold text-slate-800">Audio Track Queue & Multi-File Merger</p>
+                  <p className="text-[11px] text-slate-500">Upload one or multiple MP3/WAV/AAC/OGG tracks to trim, convert, or join sequentially</p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <label className="py-2 px-3.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-bold cursor-pointer flex items-center gap-1.5">
+                  <Plus className="w-3.5 h-3.5" /> Add Audio Clips
+                  <input type="file" multiple accept="audio/*" onChange={(e) => void handleUploadMultipleAudio(e)} className="hidden" />
+                </label>
+                {queuedClips.length >= 2 && (
+                  <button
+                    onClick={() => void handleMergeQueuedClips()}
+                    disabled={isExporting}
+                    className="py-2 px-3.5 rounded-xl bg-slate-900 hover:bg-emerald-700 text-white text-xs font-bold"
+                  >
+                    Merge All ({queuedClips.length})
+                  </button>
+                )}
               </div>
             </div>
-            <label className="py-2 px-3.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-bold cursor-pointer transition-colors flex items-center gap-1.5">
-              <Plus className="w-3.5 h-3.5" />
-              Upload Audio File
-              <input type="file" accept="audio/*" onChange={handleUploadAudio} className="hidden" />
-            </label>
+
+            {queuedClips.length > 0 && (
+              <div className="space-y-1.5 pt-2 border-t border-slate-100">
+                {queuedClips.map((c, idx) => (
+                  <div key={c.id} className="flex items-center justify-between px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs">
+                    <button onClick={() => setAudioUrl(c.url)} className="font-semibold text-slate-800 hover:text-emerald-700 truncate">
+                      {idx + 1}. {c.name} ({c.durationSec}s)
+                    </button>
+                    <button
+                      onClick={() => setQueuedClips((prev) => prev.filter((item) => item.id !== c.id))}
+                      className="text-slate-400 hover:text-rose-600"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
 
         <div className="space-y-4">
           <div className="bg-white rounded-2xl p-5 shadow-xs border border-slate-200 space-y-4">
             <h4 className="text-xs font-bold text-slate-900 uppercase tracking-wider flex items-center gap-1.5">
-              <Sliders className="w-4 h-4 text-emerald-600" />
-              Gain & Speed Multipliers
+              <Sliders className="w-4 h-4 text-emerald-600" /> Gain & Speed
             </h4>
 
             <div className="space-y-1">
@@ -687,8 +820,7 @@ export const AudioEditor: React.FC<AudioEditorProps> = ({ initialProject }) => {
 
           <div className="bg-white rounded-2xl p-5 shadow-xs border border-slate-200 space-y-4">
             <h4 className="text-xs font-bold text-slate-900 uppercase tracking-wider flex items-center gap-1.5">
-              <Sparkles className="w-4 h-4 text-purple-600" />
-              Envelopes & AI Audio DSP
+              <Sparkles className="w-4 h-4 text-purple-600" /> Envelopes & Audio DSP
             </h4>
 
             <div className="space-y-1">
@@ -696,15 +828,7 @@ export const AudioEditor: React.FC<AudioEditorProps> = ({ initialProject }) => {
                 <span>Fade In Duration</span>
                 <span className="font-mono tabular-nums">{fadeInSec}s</span>
               </div>
-              <input
-                type="range"
-                min="0"
-                max="5"
-                step="0.5"
-                value={fadeInSec}
-                onChange={(e) => setFadeInSec(parseFloat(e.target.value))}
-                className="w-full accent-purple-600 h-1.5 bg-slate-200 rounded-lg cursor-pointer"
-              />
+              <input type="range" min="0" max="5" step="0.5" value={fadeInSec} onChange={(e) => setFadeInSec(parseFloat(e.target.value))} className="w-full accent-purple-600 h-1.5" />
             </div>
 
             <div className="space-y-1">
@@ -712,36 +836,13 @@ export const AudioEditor: React.FC<AudioEditorProps> = ({ initialProject }) => {
                 <span>Fade Out Duration</span>
                 <span className="font-mono tabular-nums">{fadeOutSec}s</span>
               </div>
-              <input
-                type="range"
-                min="0"
-                max="5"
-                step="0.5"
-                value={fadeOutSec}
-                onChange={(e) => setFadeOutSec(parseFloat(e.target.value))}
-                className="w-full accent-purple-600 h-1.5 bg-slate-200 rounded-lg cursor-pointer"
-              />
+              <input type="range" min="0" max="5" step="0.5" value={fadeOutSec} onChange={(e) => setFadeOutSec(parseFloat(e.target.value))} className="w-full accent-purple-600 h-1.5" />
             </div>
 
             {[
-              {
-                label: 'Background Noise Reduction',
-                sub: 'Bandpass filter removes hum & hiss',
-                val: noiseReduction,
-                set: setNoiseReduction,
-              },
-              {
-                label: 'Voice Clarity Boost',
-                sub: '3.2 kHz vocal presence EQ',
-                val: voiceEnhancement,
-                set: setVoiceEnhancement,
-              },
-              {
-                label: 'Auto Loudness Normalization',
-                sub: 'Balances peaks cleanly for export',
-                val: normalizeAudio,
-                set: setNormalizeAudio,
-              },
+              { label: 'Background Noise Reduction', sub: 'Bandpass filter baked into export', val: noiseReduction, set: setNoiseReduction },
+              { label: 'Voice Clarity Boost', sub: '3.2 kHz vocal EQ baked into export', val: voiceEnhancement, set: setVoiceEnhancement },
+              { label: 'Auto Loudness Normalization', sub: 'Dynamics compression for export', val: normalizeAudio, set: setNormalizeAudio },
             ].map((toggle) => (
               <div key={toggle.label} className="pt-2 border-t border-slate-100 flex items-center justify-between">
                 <div>
@@ -755,11 +856,7 @@ export const AudioEditor: React.FC<AudioEditorProps> = ({ initialProject }) => {
                     toggle.val ? 'bg-emerald-600' : 'bg-slate-300'
                   }`}
                 >
-                  <div
-                    className={`bg-white w-4 h-4 rounded-full shadow-md transform transition-transform ${
-                      toggle.val ? 'translate-x-5' : 'translate-x-0'
-                    }`}
-                  />
+                  <div className={`bg-white w-4 h-4 rounded-full shadow-md transform transition-transform ${toggle.val ? 'translate-x-5' : 'translate-x-0'}`} />
                 </button>
               </div>
             ))}

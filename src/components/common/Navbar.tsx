@@ -70,13 +70,16 @@ export const Navbar: React.FC<NavbarProps> = ({
               onNavigate('home');
               setMobileMenuOpen(false);
             }}
-            className="flex items-center cursor-pointer group shrink-0 bg-white rounded-xl py-0.5 pr-1"
-            title="Vizora Creative Studio — Create • Edit • Transform"
+            className="flex items-center cursor-pointer group shrink-0 bg-transparent py-1 mr-2 select-none"
+            title="Vizora Creativity Studio — Create • Edit • Transform"
           >
             <img
               src={VIZORA_LOGO_URL}
-              alt="Vizora Creative Studio"
-              className="h-10 sm:h-11 w-auto object-contain group-hover:scale-[1.02] transition-transform"
+              alt="Vizora Creativity Studio"
+              loading="eager"
+              decoding="async"
+              fetchPriority="high"
+              className="h-11 sm:h-12 w-auto max-w-[140px] object-contain vizora-logo-hover-glow"
             />
           </div>
 
@@ -279,8 +282,9 @@ export const Navbar: React.FC<NavbarProps> = ({
           <div className="pb-2.5 mb-2 border-b border-slate-100 flex items-center justify-between">
             <img
               src={VIZORA_LOGO_URL}
-              alt="Vizora Creative Studio"
-              className="h-9 w-auto object-contain"
+              alt="Vizora Creativity Studio"
+              decoding="async"
+              className="h-11 w-auto object-contain vizora-logo-hover-glow"
             />
           </div>
           {[...navLinks, ...extraLinks].map((item) => {

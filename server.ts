@@ -5,7 +5,7 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, Type } from '@google/genai';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 
 dotenv.config();
@@ -15,7 +15,10 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
-const STATE_FILE = path.resolve(__dirname, '.vizora-server-state.json');
+const IS_VERCEL = process.env.VERCEL === '1';
+const STATE_FILE = IS_VERCEL
+  ? '/tmp/.vizora-server-state.json'
+  : path.resolve(__dirname, '.vizora-server-state.json');
 
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
@@ -63,6 +66,40 @@ interface ServerProviderConfig {
   endpointNote: string;
 }
 
+interface ServerPlanConfig {
+  id: 'free' | 'pro_3m' | 'pro_plus_6m' | 'pro_max_12m';
+  name: string;
+  priceINR: number;
+  durationMonths: number;
+  durationLabel: string;
+  monthlyEquivalentINR: number;
+  badge?: 'POPULAR CHOICE' | 'BEST VALUE';
+  aiCreditsPerMonth: number;
+  storageGB: number;
+  exportQuality: '720p' | '1080p' | '4K';
+  features: string[];
+  enabled: boolean;
+  buttonLabel: string;
+}
+
+interface ServerVideoJob {
+  jobId: string;
+  interactionId: string;
+  userId: string;
+  isAdmin: boolean;
+  toolId: string;
+  toolName: string;
+  cost: number;
+  prompt: string;
+  aspectRatio: string;
+  resolution: string;
+  requestId?: string;
+  status: 'processing' | 'completed' | 'failed';
+  videoUrl?: string;
+  errorMessage?: string;
+  createdAt: string;
+}
+
 interface ServerState {
   adminUsername?: string;
   adminEmail?: string;
@@ -80,9 +117,10 @@ interface ServerState {
   supportTickets: any[];
   notifications: any[];
   providerUsageLogs: any[];
-  voiceClones: any[];
   aiTools: ServerToolConfig[];
   aiProviders: ServerProviderConfig[];
+  subscriptionPlans: ServerPlanConfig[];
+  aiVideoJobs: Record<string, ServerVideoJob>;
   adminSettings: {
     businessName: string;
     supportPhone: string;
@@ -93,6 +131,100 @@ interface ServerState {
     announcementBanner: string;
   };
 }
+
+const DEFAULT_SUBSCRIPTION_PLANS: ServerPlanConfig[] = [
+  {
+    id: 'free',
+    name: 'Free Starter',
+    priceINR: 0,
+    durationMonths: 12,
+    durationLabel: '20 Free Credits Included',
+    monthlyEquivalentINR: 0,
+    aiCreditsPerMonth: 20,
+    storageGB: 0.5,
+    exportQuality: '720p',
+    enabled: true,
+    buttonLabel: 'Get Started Free',
+    features: [
+      '20 Free AI Credits on first signup (no card needed)',
+      'Basic design, photo & video editing',
+      'Basic audio trim & volume',
+      '500 MB secure cloud storage',
+      '720p HD manual exports',
+      'Standard community support',
+    ],
+  },
+  {
+    id: 'pro_3m',
+    name: '3 Months Pro',
+    priceINR: 399,
+    durationMonths: 3,
+    durationLabel: '3 Months',
+    monthlyEquivalentINR: 133,
+    aiCreditsPerMonth: 100,
+    storageGB: 5,
+    exportQuality: '1080p',
+    enabled: true,
+    buttonLabel: 'Upgrade Now',
+    features: [
+      'Full Design Studio + Multi-track Video',
+      'Photoshop-style layered Photo Editor',
+      'AI Voice & Lyria Music Studio',
+      '100 AI Credits per month',
+      '5 GB secure cloud storage',
+      '1080p Full HD exports',
+      'Priority email customer support',
+    ],
+  },
+  {
+    id: 'pro_plus_6m',
+    name: '6 Months Pro Plus',
+    priceINR: 699,
+    durationMonths: 6,
+    durationLabel: '6 Months',
+    monthlyEquivalentINR: 116.5,
+    badge: 'POPULAR CHOICE',
+    aiCreditsPerMonth: 150,
+    storageGB: 10,
+    exportQuality: '1080p',
+    enabled: true,
+    buttonLabel: 'Upgrade Now',
+    features: [
+      'All creative studios unlocked',
+      '150 AI Credits per month',
+      '10 GB secure cloud storage',
+      '1080p Full HD exports with no watermark',
+      'AI Background Remover & Design Handoff',
+      'AI Auto Captions (Hindi & English)',
+      'Gemini AI Voice, Dialogue & Lyria Music',
+      'Priority WhatsApp & phone support',
+    ],
+  },
+  {
+    id: 'pro_max_12m',
+    name: '12 Months Pro Max',
+    priceINR: 1199,
+    durationMonths: 12,
+    durationLabel: '12 Months',
+    monthlyEquivalentINR: 99.9,
+    badge: 'BEST VALUE',
+    aiCreditsPerMonth: 250,
+    storageGB: 25,
+    exportQuality: '4K',
+    enabled: true,
+    buttonLabel: 'Upgrade Now',
+    features: [
+      'All premium features & future updates',
+      '250 AI Credits per month',
+      '25 GB secure cloud storage',
+      '4K Ultra HD & 1080p 60fps export',
+      'AI Creative Assistant Campaign Builder',
+      'Gemini Omni AI Video & Layered Retouching',
+      'Dedicated VIP payment & account manager',
+      'Direct WhatsApp helpline (+91 7015090945)',
+    ],
+  },
+];
 
 const DEFAULT_TOOLS: ServerToolConfig[] = [
   { toolId: 'ai_image_gen', toolName: 'Text-to-Image Generator', category: 'image', enabled: true, creditCost: 3, providerId: 'gemini_image', description: 'Generate studio-grade photorealistic visuals from text prompts.' },
@@ -109,11 +241,8 @@ const DEFAULT_TOOLS: ServerToolConfig[] = [
   { toolId: 'ai_silence_removal', toolName: 'AI Silence Removal', category: 'video', enabled: true, creditCost: 1, providerId: 'gemini_text', description: 'Detect dead air and generate jump-cut trim schedules.' },
   { toolId: 'ai_reels_creator', toolName: 'AI Reels & Shorts Creator', category: 'video', enabled: true, creditCost: 2, providerId: 'gemini_text', description: 'Turn ideas into beat-synced vertical video blueprints.' },
   { toolId: 'ai_video_summary', toolName: 'AI Video Summarization', category: 'video', enabled: true, creditCost: 1, providerId: 'gemini_text', description: 'Chapter markers, highlights, and retention notes.' },
-  { toolId: 'ai_voice_gen', toolName: 'AI Text-to-Speech (Hindi/EN/Hinglish)', category: 'audio', enabled: true, creditCost: 2, providerId: 'gemini_tts', description: 'Natural Male/Female studio voiceovers with tone styles.' },
-  { toolId: 'elevenlabs_tts', toolName: 'ElevenLabs Ultra-Realistic TTS', category: 'audio', enabled: true, creditCost: 3, providerId: 'elevenlabs_tts', description: 'Multilingual v2 neural voices with stability & style sliders.' },
-  { toolId: 'elevenlabs_sfx', toolName: 'ElevenLabs Sound Effects Generator', category: 'audio', enabled: true, creditCost: 2, providerId: 'elevenlabs_sfx', description: 'Text-to-SFX for whooshes, explosions, ambience & transitions.' },
-  { toolId: 'elevenlabs_clone', toolName: 'ElevenLabs Instant Voice Cloning', category: 'audio', enabled: true, creditCost: 5, providerId: 'elevenlabs_clone', description: 'Clone a voice from clean sample audio with explicit consent.' },
-  { toolId: 'elevenlabs_dubbing', toolName: 'ElevenLabs AI Video Dubbing', category: 'audio', enabled: true, creditCost: 6, providerId: 'elevenlabs_tts', description: 'Translate and dub video/audio tracks across languages.' },
+  { toolId: 'ai_voice_gen', toolName: 'AI Text-to-Speech (Gemini Neural)', category: 'audio', enabled: true, creditCost: 2, providerId: 'gemini_tts', description: 'Natural Male/Female studio voiceovers across Hindi, English & Hinglish.' },
+  { toolId: 'ai_dialogue_gen', toolName: 'AI Multi-Speaker Dialogue (Gemini)', category: 'audio', enabled: true, creditCost: 3, providerId: 'gemini_tts', description: 'Synthesize multi-character podcast and commercial dialogues.' },
   { toolId: 'ai_music_gen', toolName: 'AI Music & BGM Generator (Lyria)', category: 'audio', enabled: true, creditCost: 4, providerId: 'lyria_music', description: 'Generate custom 30s commercial & background music tracks.' },
   { toolId: 'ai_transcribe', toolName: 'Speech-to-Text Transcription', category: 'audio', enabled: true, creditCost: 2, providerId: 'gemini_asr', description: 'Transcribe uploaded audio/video tracks into timestamped text.' },
   { toolId: 'ai_audio_cleanup', toolName: 'AI Voice Enhancement & Noise Removal', category: 'audio', enabled: true, creditCost: 1, providerId: 'audio_enhance_engine', description: 'Spectral voice clarity boost and background hum removal.' },
@@ -130,15 +259,12 @@ const DEFAULT_PROVIDERS: ServerProviderConfig[] = [
   { providerId: 'gemini_text', displayName: 'Gemini Text & Script Engine', capability: 'text', modelName: 'gemini-4-hydrogen', enabled: true, status: 'configuration_required', endpointNote: 'Server-side via GEMINI_API_KEY' },
   { providerId: 'gemini_image', displayName: 'AI Image Generation & Editing API', capability: 'image', modelName: 'gemini-3.1-flash-lite-image', enabled: true, status: 'configuration_required', endpointNote: 'Requires billing-enabled GEMINI_API_KEY' },
   { providerId: 'gemini_video', displayName: 'AI Video Generation Engine (Omni Flash)', capability: 'video', modelName: 'gemini-omni-1.2-flash', enabled: true, status: 'configuration_required', endpointNote: 'Requires billing-enabled GEMINI_API_KEY' },
-  { providerId: 'gemini_tts', displayName: 'Gemini Speech / Voiceover API (TTS)', capability: 'speech', modelName: 'gemini-3.8-flash-lite-tts', enabled: true, status: 'configuration_required', endpointNote: 'Server-side WAV synthesis' },
+  { providerId: 'gemini_tts', displayName: 'Gemini Speech & Dialogue API (TTS)', capability: 'speech', modelName: 'gemini-3.8-flash-lite-tts / gemini-3.8-flash-tts', enabled: true, status: 'configuration_required', endpointNote: 'Server-side WAV synthesis' },
   { providerId: 'gemini_asr', displayName: 'Subtitle / Speech Recognition API', capability: 'asr', modelName: 'gemini-3.5-transcribe', enabled: true, status: 'configuration_required', endpointNote: 'Hindi, English & Hinglish ASR' },
   { providerId: 'lyria_music', displayName: 'Lyria AI Music Generation API', capability: 'music', modelName: 'lyria-3-clip-preview', enabled: true, status: 'configuration_required', endpointNote: 'Requires billing-enabled GEMINI_API_KEY' },
-  { providerId: 'elevenlabs_tts', displayName: 'ElevenLabs Voice, STS & Dubbing API', capability: 'speech', modelName: 'eleven_multilingual_v2', enabled: true, status: 'configuration_required', endpointNote: 'Server-side via ELEVENLABS_API_KEY' },
-  { providerId: 'elevenlabs_sfx', displayName: 'ElevenLabs Sound Effects Engine', capability: 'sfx', modelName: 'elevenlabs_sound_generation_v1', enabled: true, status: 'configuration_required', endpointNote: 'Server-side via ELEVENLABS_API_KEY' },
-  { providerId: 'elevenlabs_clone', displayName: 'ElevenLabs Instant Voice Cloning', capability: 'voice_clone', modelName: 'elevenlabs_ivc', enabled: true, status: 'configuration_required', endpointNote: 'Consent-verified IVC via ELEVENLABS_API_KEY' },
   { providerId: 'bg_removal_engine', displayName: 'Background Removal Engine', capability: 'bg_removal', modelName: 'Client Canvas Chroma + Gemini Masking', enabled: true, status: 'connected', endpointNote: 'Interactive browser + server hybrid' },
   { providerId: 'rendering_engine', displayName: 'Video Rendering & MP4/WebM Pipeline', capability: 'rendering', modelName: 'Browser Canvas + WebCodecs / MediaRecorder', enabled: true, status: 'connected', endpointNote: 'Real 720p/1080p/2K/4K browser rendering' },
-  { providerId: 'audio_enhance_engine', displayName: 'Audio Enhancement & Noise Filter', capability: 'audio_enhance', modelName: 'Web Audio Dynamics + Biquad DSP', enabled: true, status: 'connected', endpointNote: 'Real-time voice boost & noise reduction' },
+  { providerId: 'audio_enhance_engine', displayName: 'Audio Enhancement & Noise Filter', capability: 'audio_enhance', modelName: 'Web Audio Dynamics + OfflineAudioContext DSP', enabled: true, status: 'connected', endpointNote: 'Real-time voice boost & noise reduction' },
 ];
 
 function createDefaultState(): ServerState {
@@ -155,7 +281,7 @@ function createDefaultState(): ServerState {
         subscriptionPlanId: 'free',
         subscriptionStatus: 'active',
         subscriptionExpiry: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
-        aiCreditsBalance: 15,
+        aiCreditsBalance: 20,
         storageUsedMB: 48,
         phone: '+91 7015090945',
         status: 'active',
@@ -176,16 +302,17 @@ function createDefaultState(): ServerState {
         id: 'notif_welcome',
         userId: null,
         title: 'Vizora Creative AI Studio Upgraded',
-        message: 'Multi-track CapCut video timeline, Hindi/English/Hinglish AI subtitles, and full generation history sync are now live.',
+        message: 'Multi-track CapCut video timeline, Photoshop-style layered Photo Studio, Gemini Voice & Lyria Music, and 20 Free Credits are now live.',
         kind: 'announcement',
         isRead: false,
         createdAt: now,
       },
     ],
     providerUsageLogs: [],
-    voiceClones: [],
     aiTools: DEFAULT_TOOLS,
     aiProviders: DEFAULT_PROVIDERS,
+    subscriptionPlans: DEFAULT_SUBSCRIPTION_PLANS,
+    aiVideoJobs: {},
     adminSettings: {
       businessName: 'Vizora Creative Studio',
       supportPhone: '+91 7015090945',
@@ -193,7 +320,7 @@ function createDefaultState(): ServerState {
       merchantName: 'Vizora Creative Studio',
       razorpayKeyId: process.env.RAZORPAY_KEY_ID || 'rzp_live_vizora_production',
       testMode: true,
-      announcementBanner: 'Canva-style Design Studio, CapCut Video Studio & ElevenLabs AI Voice Studio ready.',
+      announcementBanner: 'Canva-style Design Studio, CapCut Video Studio, Photoshop-Style Photo Studio & Gemini AI Voice & Lyria Music ready.',
     },
   };
 }
@@ -205,19 +332,39 @@ function loadServerState(): ServerState {
       const toolMap = new Map<string, ServerToolConfig>();
       DEFAULT_TOOLS.forEach((t) => toolMap.set(t.toolId, t));
       if (Array.isArray(parsed.aiTools)) {
-        parsed.aiTools.forEach((t: ServerToolConfig) => toolMap.set(t.toolId, t));
+        parsed.aiTools.forEach((t: ServerToolConfig) => {
+          if (t?.toolId && !t.toolId.startsWith('elevenlabs_')) {
+            toolMap.set(t.toolId, t);
+          }
+        });
       }
 
       const providerMap = new Map<string, ServerProviderConfig>();
       DEFAULT_PROVIDERS.forEach((p) => providerMap.set(p.providerId, p));
       if (Array.isArray(parsed.aiProviders)) {
         parsed.aiProviders.forEach((p: ServerProviderConfig) => {
+          if (!p?.providerId || p.providerId.startsWith('elevenlabs_')) return;
           const normalized = p.providerId === 'gemini_text' && p.modelName === 'gemini-3.8-flash'
             ? { ...p, modelName: 'gemini-4-hydrogen' }
             : p;
           providerMap.set(p.providerId, normalized);
         });
       }
+
+      const planMap = new Map<string, ServerPlanConfig>();
+      DEFAULT_SUBSCRIPTION_PLANS.forEach((pl) => planMap.set(pl.id, pl));
+      if (Array.isArray(parsed.subscriptionPlans)) {
+        parsed.subscriptionPlans.forEach((pl: ServerPlanConfig) => {
+          if (pl?.id && !String(pl.features?.join(' ')).toLowerCase().includes('elevenlabs')) {
+            planMap.set(pl.id, pl);
+          }
+        });
+      }
+
+      const rawBanner = String(parsed.adminSettings?.announcementBanner || '');
+      const cleanBanner = rawBanner.toLowerCase().includes('elevenlabs')
+        ? createDefaultState().adminSettings.announcementBanner
+        : rawBanner;
 
       return {
         ...createDefaultState(),
@@ -226,9 +373,15 @@ function loadServerState(): ServerState {
         enquiries: Array.isArray(parsed.enquiries) ? parsed.enquiries : [],
         mediaFiles: Array.isArray(parsed.mediaFiles) ? parsed.mediaFiles : [],
         providerUsageLogs: Array.isArray(parsed.providerUsageLogs) ? parsed.providerUsageLogs : [],
-        voiceClones: Array.isArray(parsed.voiceClones) ? parsed.voiceClones : [],
+        aiVideoJobs: parsed.aiVideoJobs && typeof parsed.aiVideoJobs === 'object' ? parsed.aiVideoJobs : {},
         aiTools: Array.from(toolMap.values()),
         aiProviders: Array.from(providerMap.values()),
+        subscriptionPlans: Array.from(planMap.values()),
+        adminSettings: {
+          ...createDefaultState().adminSettings,
+          ...(parsed.adminSettings || {}),
+          announcementBanner: cleanBanner || createDefaultState().adminSettings.announcementBanner,
+        },
       };
     }
   } catch (err) {
@@ -475,18 +628,27 @@ async function ensureSupabaseAdminAccount(params: {
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-const SERVER_PLAN_CATALOG: Record<
+const CREDIT_PACK_CATALOG: Record<
   string,
   { name: string; priceINR: number; durationMonths: number; credits: number }
 > = {
-  free: { name: 'Free Starter', priceINR: 0, durationMonths: 12, credits: 5 },
-  pro_3m: { name: '3 Months Pro', priceINR: 399, durationMonths: 3, credits: 100 },
-  pro_plus_6m: { name: '6 Months Pro Plus', priceINR: 699, durationMonths: 6, credits: 150 },
-  pro_max_12m: { name: '12 Months Pro Max', priceINR: 1199, durationMonths: 12, credits: 250 },
   credits_50: { name: 'Starter Pack (50 Credits)', priceINR: 99, durationMonths: 1, credits: 50 },
   credits_120: { name: 'Creator Pack (120 Credits)', priceINR: 199, durationMonths: 1, credits: 120 },
   credits_300: { name: 'Studio Pack (300 Credits)', priceINR: 399, durationMonths: 1, credits: 300 },
 };
+
+function getPlanCatalogEntry(planId: string): { name: string; priceINR: number; durationMonths: number; credits: number } | undefined {
+  const plan = serverState.subscriptionPlans.find((p) => p.id === planId);
+  if (plan) {
+    return {
+      name: plan.name,
+      priceINR: plan.priceINR,
+      durationMonths: plan.durationMonths,
+      credits: plan.aiCreditsPerMonth,
+    };
+  }
+  return CREDIT_PACK_CATALOG[planId];
+}
 
 async function verifyCustomerJwtIfPresent(req: Request): Promise<{ id: string; email?: string } | null> {
   const supa = getSupabaseAdmin();
@@ -547,19 +709,6 @@ async function withRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
   throw lastErr;
 }
 
-function hasConfiguredElevenLabsKey(): boolean {
-  const apiKey = process.env.ELEVENLABS_API_KEY;
-  return Boolean(
-    apiKey &&
-      apiKey.trim().length > 10 &&
-      apiKey.trim() !== 'MY_ELEVENLABS_API_KEY'
-  );
-}
-
-function getElevenLabsApiKey(): string | null {
-  return hasConfiguredElevenLabsKey() ? process.env.ELEVENLABS_API_KEY!.trim() : null;
-}
-
 function recordProviderUsage(entry: {
   userId?: string;
   providerId: string;
@@ -584,20 +733,6 @@ function recordProviderUsage(entry: {
   return log;
 }
 
-function parseAudioBase64(rawBase64: string, defaultMime = 'audio/mpeg'): { buffer: Buffer; mimeType: string } {
-  const match = String(rawBase64).match(/^data:([^;]+);base64,([\s\S]+)$/);
-  if (match) {
-    return {
-      mimeType: match[1] || defaultMime,
-      buffer: Buffer.from(match[2], 'base64'),
-    };
-  }
-  return {
-    mimeType: defaultMime,
-    buffer: Buffer.from(String(rawBase64), 'base64'),
-  };
-}
-
 // Refresh initial provider configuration state at boot
 serverState.aiProviders = serverState.aiProviders.map((p) => {
   if (p.providerId.startsWith('gemini_') || p.providerId === 'lyria_music') {
@@ -609,25 +744,26 @@ serverState.aiProviders = serverState.aiProviders.map((p) => {
         : 'GEMINI_API_KEY is not configured in server environment secrets.',
     };
   }
-  if (p.providerId.startsWith('elevenlabs_')) {
-    return {
-      ...p,
-      status: hasConfiguredElevenLabsKey() ? 'connected' : 'configuration_required',
-      lastError: hasConfiguredElevenLabsKey()
-        ? undefined
-        : 'ELEVENLABS_API_KEY is not configured in server environment secrets.',
-    };
-  }
   return p;
 });
 
 // ==========================================
-// Atomic Server Credit & History Helpers
+// Server-Authoritative Execution Actor, RBAC & Atomic Credit Ledger
 // ==========================================
+interface ExecutionActor {
+  userId: string;
+  email?: string;
+  isAdmin: boolean;
+  isGuest: boolean;
+  serverUser: ServerUser;
+}
+
+const processedIdempotencyResults = new Map<string, { timestamp: number; statusCode: number; payload: any }>();
+
 function ensureUserRecord(userId: string, userEmail?: string, userName?: string): ServerUser {
-  const id = (userId || 'usr_c71289').trim();
+  const id = (userId || 'usr_guest').trim();
   let user = serverState.users.find((u) => u.id === id);
-  if (!user && userEmail) {
+  if (!user && userEmail && id !== 'usr_guest') {
     user = serverState.users.find((u) => u.email.toLowerCase() === userEmail.toLowerCase());
   }
   if (!user) {
@@ -642,7 +778,7 @@ function ensureUserRecord(userId: string, userEmail?: string, userName?: string)
       subscriptionPlanId: 'free',
       subscriptionStatus: 'active',
       subscriptionExpiry: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
-      aiCreditsBalance: id === 'usr_guest' ? 5 : 15,
+      aiCreditsBalance: id === 'usr_guest' ? 0 : 20,
       storageUsedMB: 0,
       status: 'active',
       emailVerified: true,
@@ -654,32 +790,252 @@ function ensureUserRecord(userId: string, userEmail?: string, userName?: string)
   return user;
 }
 
-function reserveUserCredits(
-  user: ServerUser,
+async function resolveExecutionActor(
+  req: Request,
+  body: { userId?: string; userEmail?: string; userName?: string } = {}
+): Promise<ExecutionActor> {
+  const authHeader = req.headers.authorization || '';
+  const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+
+  // 1. Server-issued admin session bearer token (RBAC bypasses credit deduction)
+  if (bearerToken) {
+    const adminSession = adminSessions.get(bearerToken);
+    if (adminSession && adminSession.expiresAt > Date.now()) {
+      const adminUserId = adminSession.supabaseUserId || `admin_${adminSession.email}`;
+      const serverUser = ensureUserRecord(adminUserId, adminSession.email, adminSession.username || 'Admin');
+      serverUser.role = 'admin';
+      return {
+        userId: adminUserId,
+        email: adminSession.email,
+        isAdmin: true,
+        isGuest: false,
+        serverUser,
+      };
+    }
+
+    // 2. Verified Supabase Auth JWT -> check authoritative DB role (`user_roles`)
+    const supa = getSupabaseAdmin();
+    if (supa) {
+      try {
+        const { data: userData, error } = await supa.auth.getUser(bearerToken);
+        if (!error && userData?.user) {
+          const { data: roleRow } = await supa
+            .from('user_roles')
+            .select('role')
+            .eq('user_id', userData.user.id)
+            .maybeSingle();
+          const isAdmin = roleRow?.role === 'admin' || roleRow?.role === 'super_admin';
+          const serverUser = ensureUserRecord(
+            userData.user.id,
+            userData.user.email || body.userEmail,
+            (userData.user.user_metadata?.full_name as string) || body.userName
+          );
+          if (isAdmin) serverUser.role = 'admin';
+          return {
+            userId: userData.user.id,
+            email: userData.user.email || body.userEmail,
+            isAdmin,
+            isGuest: false,
+            serverUser,
+          };
+        }
+      } catch {
+        // fall through cleanly
+      }
+    }
+  }
+
+  // 3. Fallback customer lookup (never trusts client-supplied balances or admin role claims)
+  const rawId = String(body.userId || 'usr_guest').trim();
+  const isGuest = !rawId || rawId === 'usr_guest';
+  const serverUser = ensureUserRecord(rawId, body.userEmail, body.userName);
+  return {
+    userId: serverUser.id,
+    email: body.userEmail || serverUser.email,
+    isAdmin: false,
+    isGuest,
+    serverUser,
+  };
+}
+
+async function reserveActorCredits(
+  actor: ExecutionActor,
   toolId: string,
   toolName: string,
-  clientBalance?: number
-): { ok: true; cost: number; balanceAfter: number } | { ok: false; status: number; error: string } {
-  if (user.status === 'suspended') {
-    return { ok: false, status: 403, error: 'Your account is suspended. Contact support at +91 7015090945.' };
+  requestId?: string
+): Promise<
+  | { ok: true; cost: number; bypassed: boolean; balanceAfter: number }
+  | { ok: false; status: number; error: string; balanceAfter: number }
+> {
+  if (actor.isGuest) {
+    return {
+      ok: false,
+      status: 401,
+      error: 'Create a free Vizora account to claim your 20 Free AI Credits and run AI tools.',
+      balanceAfter: 0,
+    };
+  }
+
+  if (!actor.isAdmin && actor.serverUser.status === 'suspended') {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Your account is suspended. Contact support at +91 7015090945.',
+      balanceAfter: actor.serverUser.aiCreditsBalance,
+    };
   }
 
   const toolCfg = serverState.aiTools.find((t) => t.toolId === toolId);
-  if (toolCfg && !toolCfg.enabled) {
-    return { ok: false, status: 403, error: `${toolCfg.toolName} is currently disabled by administrator.` };
+  if (!actor.isAdmin && toolCfg && !toolCfg.enabled) {
+    return {
+      ok: false,
+      status: 403,
+      error: `${toolCfg.toolName} is currently disabled by administrator.`,
+      balanceAfter: actor.serverUser.aiCreditsBalance,
+    };
   }
 
-  // Keep server wallet synced if first time seeing client credit top-up
-  if (typeof clientBalance === 'number' && clientBalance > user.aiCreditsBalance) {
-    user.aiCreditsBalance = clientBalance;
+  // Server-verified Admin bypass: unlimited tool usage without credit deductions
+  if (actor.isAdmin) {
+    return {
+      ok: true,
+      cost: 0,
+      bypassed: true,
+      balanceAfter: actor.serverUser.aiCreditsBalance,
+    };
   }
 
-  const cost = toolCfg ? toolCfg.creditCost : 1;
+  const cost = toolCfg ? Math.max(0, Number(toolCfg.creditCost) || 1) : 1;
+  const supa = getSupabaseAdmin();
+
+  if (supa && UUID_REGEX.test(actor.userId)) {
+    try {
+      // Mark expired paid subscription cleanly if past expiry
+      const { data: activeSub } = await supa
+        .from('subscriptions')
+        .select('id, plan_id, expires_at, status')
+        .eq('user_id', actor.userId)
+        .eq('status', 'active')
+        .order('expires_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      if (activeSub && activeSub.plan_id !== 'free' && new Date(activeSub.expires_at).getTime() < Date.now()) {
+        await supa.from('subscriptions').update({ status: 'expired' }).eq('id', activeSub.id);
+      }
+
+      // Preferred atomic Postgres RPC (migration 006)
+      const { data: rpcRows, error: rpcErr } = await supa.rpc('deduct_credits_atomic', {
+        p_user_id: actor.userId,
+        p_amount: cost,
+        p_tool_name: toolName,
+        p_description: `Executed ${toolName}`,
+        p_request_id: requestId || null,
+      });
+
+      if (!rpcErr && Array.isArray(rpcRows) && rpcRows.length > 0) {
+        const r = rpcRows[0] as { ok: boolean; bypassed: boolean; balance_after: number; error_message?: string };
+        actor.serverUser.aiCreditsBalance = Number(r.balance_after ?? actor.serverUser.aiCreditsBalance);
+        if (r.bypassed) {
+          return { ok: true, cost: 0, bypassed: true, balanceAfter: actor.serverUser.aiCreditsBalance };
+        }
+        if (!r.ok) {
+          return {
+            ok: false,
+            status: 402,
+            error:
+              r.error_message ||
+              `Your free credits are exhausted (${actor.serverUser.aiCreditsBalance} remaining, ${cost} required). Please purchase a subscription plan or credit pack to continue.`,
+            balanceAfter: actor.serverUser.aiCreditsBalance,
+          };
+        }
+        persistServerState();
+        return { ok: true, cost, bypassed: false, balanceAfter: actor.serverUser.aiCreditsBalance };
+      }
+
+      // Fallback table deduction if 006 RPC not yet applied in Supabase
+      if (requestId) {
+        const { data: dupTxn } = await supa
+          .from('credit_transactions')
+          .select('balance_after')
+          .eq('user_id', actor.userId)
+          .eq('reference_id', requestId)
+          .eq('type', 'deduction')
+          .maybeSingle();
+        if (dupTxn) {
+          actor.serverUser.aiCreditsBalance = Number(dupTxn.balance_after || 0);
+          return { ok: true, cost, bypassed: false, balanceAfter: actor.serverUser.aiCreditsBalance };
+        }
+      }
+
+      await supa
+        .from('credit_wallets')
+        .upsert({ user_id: actor.userId, balance: 20, monthly_allowance: 20, total_earned: 20 }, { onConflict: 'user_id', ignoreDuplicates: true });
+
+      const { data: wallet } = await supa
+        .from('credit_wallets')
+        .select('balance, total_spent')
+        .eq('user_id', actor.userId)
+        .maybeSingle();
+
+      const currentBal = Number(wallet?.balance ?? 20);
+      if (currentBal < cost) {
+        actor.serverUser.aiCreditsBalance = currentBal;
+        return {
+          ok: false,
+          status: 402,
+          error: `Your credits are exhausted (${currentBal} remaining, ${cost} required). Purchase a subscription plan or credit pack to continue.`,
+          balanceAfter: currentBal,
+        };
+      }
+
+      const { data: updatedWallet, error: updErr } = await supa
+        .from('credit_wallets')
+        .update({
+          balance: currentBal - cost,
+          total_spent: Number(wallet?.total_spent || 0) + cost,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('user_id', actor.userId)
+        .gte('balance', cost)
+        .select('balance')
+        .maybeSingle();
+
+      if (updErr || !updatedWallet) {
+        return {
+          ok: false,
+          status: 402,
+          error: 'Could not reserve credits atomically. Please check your credit balance.',
+          balanceAfter: currentBal,
+        };
+      }
+
+      const nextBal = Number(updatedWallet.balance);
+      actor.serverUser.aiCreditsBalance = nextBal;
+      await supa.from('credit_transactions').insert({
+        user_id: actor.userId,
+        tool_name: toolName,
+        amount: -cost,
+        type: 'deduction',
+        balance_after: nextBal,
+        description: `Executed ${toolName}`,
+        reference_id: requestId || null,
+      });
+      persistServerState();
+      return { ok: true, cost, bypassed: false, balanceAfter: nextBal };
+    } catch (err) {
+      console.warn('Supabase credit reservation warning:', err);
+    }
+  }
+
+  // Local / serverState fallback when Supabase service role isn't configured
+  const user = actor.serverUser;
   if (user.aiCreditsBalance < cost) {
     return {
       ok: false,
       status: 402,
-      error: `Insufficient AI credits. Balance: ${user.aiCreditsBalance}, required: ${cost}.`,
+      error: `Your credits are exhausted (${user.aiCreditsBalance} remaining, ${cost} required). Please purchase a subscription or credit pack to continue.`,
+      balanceAfter: user.aiCreditsBalance,
     };
   }
 
@@ -693,26 +1049,83 @@ function reserveUserCredits(
     timestamp: new Date().toISOString(),
     balanceAfter: user.aiCreditsBalance,
     description: `Executed ${toolName}`,
+    referenceId: requestId || undefined,
   });
   persistServerState();
-  return { ok: true, cost, balanceAfter: user.aiCreditsBalance };
+  return { ok: true, cost, bypassed: false, balanceAfter: user.aiCreditsBalance };
 }
 
-function refundUserCredits(user: ServerUser, cost: number, toolName: string, reason: string) {
-  if (cost <= 0) return user.aiCreditsBalance;
-  user.aiCreditsBalance += cost;
+async function refundActorCredits(
+  actor: ExecutionActor,
+  cost: number,
+  toolName: string,
+  reason: string,
+  requestId?: string
+): Promise<number> {
+  if (actor.isAdmin || cost <= 0) return actor.serverUser.aiCreditsBalance;
+
+  const supa = getSupabaseAdmin();
+  if (supa && UUID_REGEX.test(actor.userId)) {
+    try {
+      const { data: rpcRows, error: rpcErr } = await supa.rpc('refund_credits_atomic', {
+        p_user_id: actor.userId,
+        p_amount: cost,
+        p_tool_name: toolName,
+        p_description: `Auto-refund: ${reason}`,
+        p_request_id: requestId || null,
+      });
+
+      if (!rpcErr && Array.isArray(rpcRows) && rpcRows.length > 0) {
+        const bal = Number((rpcRows[0] as any).balance_after ?? actor.serverUser.aiCreditsBalance);
+        actor.serverUser.aiCreditsBalance = bal;
+        persistServerState();
+        return bal;
+      }
+
+      const { data: wallet } = await supa
+        .from('credit_wallets')
+        .select('balance, total_spent')
+        .eq('user_id', actor.userId)
+        .maybeSingle();
+      const nextBal = Number(wallet?.balance || 0) + cost;
+      await supa
+        .from('credit_wallets')
+        .update({
+          balance: nextBal,
+          total_spent: Math.max(0, Number(wallet?.total_spent || 0) - cost),
+          updated_at: new Date().toISOString(),
+        })
+        .eq('user_id', actor.userId);
+      await supa.from('credit_transactions').insert({
+        user_id: actor.userId,
+        tool_name: toolName,
+        amount: cost,
+        type: 'refund',
+        balance_after: nextBal,
+        description: `Auto-refund: ${reason}`,
+        reference_id: requestId ? `refund:${requestId}` : null,
+      });
+      actor.serverUser.aiCreditsBalance = nextBal;
+      persistServerState();
+      return nextBal;
+    } catch (err) {
+      console.warn('Supabase refund warning:', err);
+    }
+  }
+
+  actor.serverUser.aiCreditsBalance += cost;
   serverState.creditTransactions.unshift({
     id: `tx_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-    userId: user.id,
+    userId: actor.serverUser.id,
     toolName,
     amount: cost,
     type: 'refund',
     timestamp: new Date().toISOString(),
-    balanceAfter: user.aiCreditsBalance,
+    balanceAfter: actor.serverUser.aiCreditsBalance,
     description: `Auto-refund: ${reason}`,
   });
   persistServerState();
-  return user.aiCreditsBalance;
+  return actor.serverUser.aiCreditsBalance;
 }
 
 function recordGenerationHistory(entry: {
@@ -755,7 +1168,7 @@ function updateProviderStatus(
 }
 
 // ==========================================
-// Public Config / Tool Settings Endpoints
+// Public Config / Plans / Tool Settings Endpoints
 // ==========================================
 app.get('/api/public/tools', (_req, res) => {
   return res.json({
@@ -765,17 +1178,50 @@ app.get('/api/public/tools', (_req, res) => {
   });
 });
 
-app.post('/api/auth/sync-user', (req, res) => {
-  const { id, email, name, avatarUrl, aiCreditsBalance } = req.body || {};
-  if (!id && !email) {
+app.get('/api/public/plans', async (_req, res) => {
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    try {
+      const { data, error } = await supa
+        .from('subscription_plans')
+        .select('*')
+        .order('sort_order', { ascending: true });
+      if (!error && Array.isArray(data) && data.length > 0) {
+        const mapped: ServerPlanConfig[] = data.map((row: any) => ({
+          id: row.id,
+          name: row.name,
+          priceINR: Number(row.price_inr || 0),
+          durationMonths: Number(row.duration_months || 1),
+          durationLabel: row.duration_label,
+          monthlyEquivalentINR: Number(row.monthly_equivalent_inr || 0),
+          badge: row.badge || undefined,
+          aiCreditsPerMonth: Number(row.ai_credits_per_month || 0),
+          storageGB: Number(row.storage_gb || 0),
+          exportQuality: row.export_quality || '1080p',
+          features: Array.isArray(row.features) ? row.features : [],
+          enabled: Boolean(row.enabled),
+          buttonLabel: row.button_label || 'Upgrade Now',
+        }));
+        serverState.subscriptionPlans = mapped;
+        return res.json({ success: true, plans: mapped });
+      }
+    } catch {
+      // fallback cleanly to serverState.subscriptionPlans
+    }
+  }
+  return res.json({ success: true, plans: serverState.subscriptionPlans });
+});
+
+app.post('/api/auth/sync-user', async (req, res) => {
+  const { id, email, name, avatarUrl } = req.body || {};
+  const verifiedJwt = await verifyCustomerJwtIfPresent(req);
+  const resolvedId = verifiedJwt?.id || id;
+  if (!resolvedId && !email) {
     return res.status(400).json({ success: false, error: 'User id or email required.' });
   }
-  const user = ensureUserRecord(id || `usr_${Date.now()}`, email, name);
+  const user = ensureUserRecord(resolvedId || `usr_${Date.now()}`, verifiedJwt?.email || email, name);
   if (name) user.name = name;
   if (avatarUrl) user.avatarUrl = avatarUrl;
-  if (typeof aiCreditsBalance === 'number' && aiCreditsBalance > user.aiCreditsBalance) {
-    user.aiCreditsBalance = aiCreditsBalance;
-  }
   user.lastLoginAt = new Date().toISOString();
   persistServerState();
   return res.json({ success: true, user });
@@ -1051,37 +1497,46 @@ app.post('/api/ai/content', async (req, res) => {
     prompt,
     language = 'English',
     context = '',
-    userId = 'usr_c71289',
+    userId = 'usr_guest',
     userEmail,
     userName,
-    clientBalance,
+    requestId,
   } = req.body || {};
 
   if (!prompt || !String(prompt).trim()) {
     return res.status(400).json({ success: false, error: 'Prompt is required.' });
   }
 
-  const user = ensureUserRecord(userId, userEmail, userName);
-  const reservation = reserveUserCredits(user, toolId, toolName, clientBalance);
+  const actor = await resolveExecutionActor(req, { userId, userEmail, userName });
+  const idemKey = requestId ? `${actor.userId}:${requestId}` : '';
+  if (idemKey) {
+    const cached = processedIdempotencyResults.get(idemKey);
+    if (cached) {
+      return res.status(cached.statusCode).json(cached.payload);
+    }
+  }
+
+  const reservation = await reserveActorCredits(actor, toolId, toolName, requestId);
   if (!reservation.ok) {
     return res.status(reservation.status).json({
       success: false,
       error: reservation.error,
-      creditsBalance: user.aiCreditsBalance,
+      creditsBalance: reservation.balanceAfter,
     });
   }
 
   const ai = getAiClient();
   if (!ai) {
-    const refundedBal = refundUserCredits(
-      user,
+    const refundedBal = await refundActorCredits(
+      actor,
       reservation.cost,
       toolName,
-      'Gemini API key not configured'
+      'Gemini API key not configured',
+      requestId
     );
     updateProviderStatus('gemini_text', 'configuration_required', 'GEMINI_API_KEY is missing.');
     const historyItem = recordGenerationHistory({
-      userId: user.id,
+      userId: actor.userId,
       projectName: `${toolName}: ${String(prompt).slice(0, 36)}`,
       projectType: 'content',
       toolId,
@@ -1094,7 +1549,7 @@ app.post('/api/ai/content', async (req, res) => {
     return res.status(503).json({
       success: false,
       status: 'configuration_required',
-      refunded: true,
+      refunded: reservation.cost > 0,
       creditsBalance: refundedBal,
       historyItem,
       error:
@@ -1170,7 +1625,7 @@ app.post('/api/ai/content', async (req, res) => {
 
     updateProviderStatus('gemini_text', 'connected');
     recordProviderUsage({
-      userId: user.id,
+      userId: actor.userId,
       providerId: 'gemini_text',
       endpoint: '/api/ai/content',
       unitsUsed: result.length,
@@ -1180,7 +1635,7 @@ app.post('/api/ai/content', async (req, res) => {
       status: 'success',
     });
     const historyItem = recordGenerationHistory({
-      userId: user.id,
+      userId: actor.userId,
       projectName: `${toolName}: ${String(prompt).slice(0, 36)}`,
       projectType: tool === 'subtitles_generator' || tool === 'silence_removal_plan' || tool === 'video_summary' ? 'video' : 'content',
       toolId,
@@ -1191,20 +1646,23 @@ app.post('/api/ai/content', async (req, res) => {
       usedCredits: reservation.cost,
     });
 
-    return res.json({
+    const payload = {
       success: true,
       result,
+      bypassedCredits: reservation.bypassed,
       creditsUsed: reservation.cost,
-      creditsBalance: user.aiCreditsBalance,
+      creditsBalance: actor.serverUser.aiCreditsBalance,
       historyItem,
-    });
+    };
+    if (idemKey) processedIdempotencyResults.set(idemKey, { timestamp: Date.now(), statusCode: 200, payload });
+    return res.json(payload);
   } catch (err: any) {
     console.error('Gemini content generation error:', err);
     const errMsg = err?.message || 'Failed to generate AI content.';
-    const refundedBal = refundUserCredits(user, reservation.cost, toolName, errMsg);
+    const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, errMsg, requestId);
     updateProviderStatus('gemini_text', 'api_error', errMsg);
     const historyItem = recordGenerationHistory({
-      userId: user.id,
+      userId: actor.userId,
       projectName: `${toolName}: ${String(prompt).slice(0, 36)}`,
       projectType: 'content',
       toolId,
@@ -1218,10 +1676,10 @@ app.post('/api/ai/content', async (req, res) => {
     return res.status(502).json({
       success: false,
       status: 'api_error',
-      refunded: true,
+      refunded: reservation.cost > 0,
       creditsBalance: refundedBal,
       historyItem,
-      error: `${errMsg} (${reservation.cost} credits automatically refunded.)`,
+      error: `${errMsg}${reservation.cost > 0 ? ` (${reservation.cost} credits automatically refunded.)` : ''}`,
     });
   }
 });
@@ -1237,32 +1695,38 @@ app.post('/api/ai/tts', async (req, res) => {
     language = 'English',
     toolId = 'ai_voice_gen',
     toolName = 'AI Voice Generator (TTS)',
-    userId = 'usr_c71289',
+    userId = 'usr_guest',
     userEmail,
     userName,
-    clientBalance,
+    requestId,
   } = req.body || {};
 
   if (!text || !String(text).trim()) {
     return res.status(400).json({ success: false, error: 'Script text is required for TTS.' });
   }
 
-  const user = ensureUserRecord(userId, userEmail, userName);
-  const reservation = reserveUserCredits(user, toolId, toolName, clientBalance);
+  const actor = await resolveExecutionActor(req, { userId, userEmail, userName });
+  const idemKey = requestId ? `${actor.userId}:${requestId}` : '';
+  if (idemKey) {
+    const cached = processedIdempotencyResults.get(idemKey);
+    if (cached) return res.status(cached.statusCode).json(cached.payload);
+  }
+
+  const reservation = await reserveActorCredits(actor, toolId, toolName, requestId);
   if (!reservation.ok) {
     return res.status(reservation.status).json({
       success: false,
       error: reservation.error,
-      creditsBalance: user.aiCreditsBalance,
+      creditsBalance: reservation.balanceAfter,
     });
   }
 
   const ai = getAiClient();
   if (!ai) {
-    const refundedBal = refundUserCredits(user, reservation.cost, toolName, 'GEMINI_API_KEY missing');
+    const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, 'GEMINI_API_KEY missing', requestId);
     updateProviderStatus('gemini_tts', 'configuration_required', 'GEMINI_API_KEY is missing.');
     const historyItem = recordGenerationHistory({
-      userId: user.id,
+      userId: actor.userId,
       projectName: `Voiceover: ${String(text).slice(0, 36)}`,
       projectType: 'audio',
       toolId,
@@ -1275,7 +1739,7 @@ app.post('/api/ai/tts', async (req, res) => {
     return res.status(503).json({
       success: false,
       status: 'configuration_required',
-      refunded: true,
+      refunded: reservation.cost > 0,
       creditsBalance: refundedBal,
       historyItem,
       error: 'Speech API is not configured (GEMINI_API_KEY missing). Credits automatically refunded.',
@@ -1318,7 +1782,7 @@ app.post('/api/ai/tts', async (req, res) => {
     const audioDataUrl = `data:audio/wav;base64,${base64Audio}`;
     updateProviderStatus('gemini_tts', 'connected');
     const historyItem = recordGenerationHistory({
-      userId: user.id,
+      userId: actor.userId,
       projectName: `Voiceover (${voice}): ${String(text).slice(0, 32)}`,
       projectType: 'audio',
       toolId,
@@ -1330,20 +1794,23 @@ app.post('/api/ai/tts', async (req, res) => {
       usedCredits: reservation.cost,
     });
 
-    return res.json({
+    const payload = {
       success: true,
       audioDataUrl,
+      bypassedCredits: reservation.bypassed,
       creditsUsed: reservation.cost,
-      creditsBalance: user.aiCreditsBalance,
+      creditsBalance: actor.serverUser.aiCreditsBalance,
       historyItem,
-    });
+    };
+    if (idemKey) processedIdempotencyResults.set(idemKey, { timestamp: Date.now(), statusCode: 200, payload });
+    return res.json(payload);
   } catch (err: any) {
     console.error('Gemini TTS error:', err);
     const errMsg = err?.message || 'Speech synthesis failed.';
-    const refundedBal = refundUserCredits(user, reservation.cost, toolName, errMsg);
+    const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, errMsg, requestId);
     updateProviderStatus('gemini_tts', 'api_error', errMsg);
     const historyItem = recordGenerationHistory({
-      userId: user.id,
+      userId: actor.userId,
       projectName: `Voiceover: ${String(text).slice(0, 36)}`,
       projectType: 'audio',
       toolId,
@@ -1357,10 +1824,10 @@ app.post('/api/ai/tts', async (req, res) => {
     return res.status(502).json({
       success: false,
       status: 'api_error',
-      refunded: true,
+      refunded: reservation.cost > 0,
       creditsBalance: refundedBal,
       historyItem,
-      error: `${errMsg} (${reservation.cost} credits automatically refunded.)`,
+      error: `${errMsg}${reservation.cost > 0 ? ` (${reservation.cost} credits automatically refunded.)` : ''}`,
     });
   }
 });
@@ -1376,10 +1843,10 @@ app.post('/api/ai/transcribe', async (req, res) => {
     language = 'Hindi & English (Bilingual)',
     toolId = 'ai_auto_captions',
     toolName = 'AI Auto Captions',
-    userId = 'usr_c71289',
+    userId = 'usr_guest',
     userEmail,
     userName,
-    clientBalance,
+    requestId,
   } = req.body || {};
 
   if (!audioBase64 && !dialogueText) {
@@ -1389,22 +1856,28 @@ app.post('/api/ai/transcribe', async (req, res) => {
     });
   }
 
-  const user = ensureUserRecord(userId, userEmail, userName);
-  const reservation = reserveUserCredits(user, toolId, toolName, clientBalance);
+  const actor = await resolveExecutionActor(req, { userId, userEmail, userName });
+  const idemKey = requestId ? `${actor.userId}:${requestId}` : '';
+  if (idemKey) {
+    const cached = processedIdempotencyResults.get(idemKey);
+    if (cached) return res.status(cached.statusCode).json(cached.payload);
+  }
+
+  const reservation = await reserveActorCredits(actor, toolId, toolName, requestId);
   if (!reservation.ok) {
     return res.status(reservation.status).json({
       success: false,
       error: reservation.error,
-      creditsBalance: user.aiCreditsBalance,
+      creditsBalance: reservation.balanceAfter,
     });
   }
 
   const ai = getAiClient();
   if (!ai) {
-    const refundedBal = refundUserCredits(user, reservation.cost, toolName, 'GEMINI_API_KEY missing');
+    const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, 'GEMINI_API_KEY missing', requestId);
     updateProviderStatus('gemini_asr', 'configuration_required', 'GEMINI_API_KEY is missing.');
     const historyItem = recordGenerationHistory({
-      userId: user.id,
+      userId: actor.userId,
       projectName: `Subtitles: ${(dialogueText || 'Audio Track').slice(0, 32)}`,
       projectType: 'video',
       toolId,
@@ -1417,7 +1890,7 @@ app.post('/api/ai/transcribe', async (req, res) => {
     return res.status(503).json({
       success: false,
       status: 'configuration_required',
-      refunded: true,
+      refunded: reservation.cost > 0,
       creditsBalance: refundedBal,
       historyItem,
       error: 'Speech Recognition API is not configured. Credits automatically refunded.',
@@ -1482,7 +1955,7 @@ app.post('/api/ai/transcribe', async (req, res) => {
 
     updateProviderStatus('gemini_asr', 'connected');
     const historyItem = recordGenerationHistory({
-      userId: user.id,
+      userId: actor.userId,
       projectName: `Subtitles (${language})`,
       projectType: 'video',
       toolId,
@@ -1493,22 +1966,25 @@ app.post('/api/ai/transcribe', async (req, res) => {
       usedCredits: reservation.cost,
     });
 
-    return res.json({
+    const payload = {
       success: true,
       text: parsed.fullText || rawOutput,
       segments,
       srt,
+      bypassedCredits: reservation.bypassed,
       creditsUsed: reservation.cost,
-      creditsBalance: user.aiCreditsBalance,
+      creditsBalance: actor.serverUser.aiCreditsBalance,
       historyItem,
-    });
+    };
+    if (idemKey) processedIdempotencyResults.set(idemKey, { timestamp: Date.now(), statusCode: 200, payload });
+    return res.json(payload);
   } catch (err: any) {
     console.error('Transcription error:', err);
     const errMsg = err?.message || 'Speech recognition failed.';
-    const refundedBal = refundUserCredits(user, reservation.cost, toolName, errMsg);
+    const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, errMsg, requestId);
     updateProviderStatus('gemini_asr', 'api_error', errMsg);
     const historyItem = recordGenerationHistory({
-      userId: user.id,
+      userId: actor.userId,
       projectName: `Subtitles (${language})`,
       projectType: 'video',
       toolId,
@@ -1522,10 +1998,10 @@ app.post('/api/ai/transcribe', async (req, res) => {
     return res.status(502).json({
       success: false,
       status: 'api_error',
-      refunded: true,
+      refunded: reservation.cost > 0,
       creditsBalance: refundedBal,
       historyItem,
-      error: `${errMsg} (${reservation.cost} credits automatically refunded.)`,
+      error: `${errMsg}${reservation.cost > 0 ? ` (${reservation.cost} credits automatically refunded.)` : ''}`,
     });
   }
 });
@@ -1543,32 +2019,38 @@ app.post('/api/ai/image', async (req, res) => {
     imageMimeType = 'image/png',
     toolId = 'ai_image_gen',
     toolName = 'AI Image Generator',
-    userId = 'usr_c71289',
+    userId = 'usr_guest',
     userEmail,
     userName,
-    clientBalance,
+    requestId,
   } = req.body || {};
 
   if (!prompt || !String(prompt).trim()) {
     return res.status(400).json({ success: false, error: 'Image prompt is required.' });
   }
 
-  const user = ensureUserRecord(userId, userEmail, userName);
-  const reservation = reserveUserCredits(user, toolId, toolName, clientBalance);
+  const actor = await resolveExecutionActor(req, { userId, userEmail, userName });
+  const idemKey = requestId ? `${actor.userId}:${requestId}` : '';
+  if (idemKey) {
+    const cached = processedIdempotencyResults.get(idemKey);
+    if (cached) return res.status(cached.statusCode).json(cached.payload);
+  }
+
+  const reservation = await reserveActorCredits(actor, toolId, toolName, requestId);
   if (!reservation.ok) {
     return res.status(reservation.status).json({
       success: false,
       error: reservation.error,
-      creditsBalance: user.aiCreditsBalance,
+      creditsBalance: reservation.balanceAfter,
     });
   }
 
   const ai = getAiClient();
   if (!ai) {
-    const refundedBal = refundUserCredits(user, reservation.cost, toolName, 'GEMINI_API_KEY missing');
+    const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, 'GEMINI_API_KEY missing', requestId);
     updateProviderStatus('gemini_image', 'configuration_required', 'GEMINI_API_KEY is missing.');
     const historyItem = recordGenerationHistory({
-      userId: user.id,
+      userId: actor.userId,
       projectName: `${toolName}: ${String(prompt).slice(0, 32)}`,
       projectType: 'image',
       toolId,
@@ -1581,7 +2063,7 @@ app.post('/api/ai/image', async (req, res) => {
     return res.status(503).json({
       success: false,
       status: 'configuration_required',
-      refunded: true,
+      refunded: reservation.cost > 0,
       creditsBalance: refundedBal,
       historyItem,
       error: 'AI Image API is not configured (GEMINI_API_KEY missing). Credits automatically refunded.',
@@ -1642,7 +2124,7 @@ app.post('/api/ai/image', async (req, res) => {
 
     updateProviderStatus('gemini_image', 'connected');
     const historyItem = recordGenerationHistory({
-      userId: user.id,
+      userId: actor.userId,
       projectName: `${toolName}: ${String(prompt).slice(0, 32)}`,
       projectType: 'image',
       toolId,
@@ -1654,20 +2136,23 @@ app.post('/api/ai/image', async (req, res) => {
       usedCredits: reservation.cost,
     });
 
-    return res.json({
+    const payload = {
       success: true,
       imageUrl: generatedDataUrl,
+      bypassedCredits: reservation.bypassed,
       creditsUsed: reservation.cost,
-      creditsBalance: user.aiCreditsBalance,
+      creditsBalance: actor.serverUser.aiCreditsBalance,
       historyItem,
-    });
+    };
+    if (idemKey) processedIdempotencyResults.set(idemKey, { timestamp: Date.now(), statusCode: 200, payload });
+    return res.json(payload);
   } catch (err: any) {
     console.error('Gemini image error:', err);
     const errMsg = err?.message || 'Image generation failed or requires a billing-enabled API key.';
-    const refundedBal = refundUserCredits(user, reservation.cost, toolName, errMsg);
+    const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, errMsg, requestId);
     updateProviderStatus('gemini_image', 'api_error', errMsg);
     const historyItem = recordGenerationHistory({
-      userId: user.id,
+      userId: actor.userId,
       projectName: `${toolName}: ${String(prompt).slice(0, 32)}`,
       projectType: 'image',
       toolId,
@@ -1681,10 +2166,10 @@ app.post('/api/ai/image', async (req, res) => {
     return res.status(502).json({
       success: false,
       status: 'api_error',
-      refunded: true,
+      refunded: reservation.cost > 0,
       creditsBalance: refundedBal,
       historyItem,
-      error: `${errMsg} (${reservation.cost} credits automatically refunded.)`,
+      error: `${errMsg}${reservation.cost > 0 ? ` (${reservation.cost} credits automatically refunded.)` : ''}`,
     });
   }
 });
@@ -1698,32 +2183,38 @@ app.post('/api/ai/music', async (req, res) => {
     mood = 'commercial',
     toolId = 'ai_music_gen',
     toolName = 'AI Music & BGM Generator (Lyria)',
-    userId = 'usr_c71289',
+    userId = 'usr_guest',
     userEmail,
     userName,
-    clientBalance,
+    requestId,
   } = req.body || {};
 
   if (!prompt || !String(prompt).trim()) {
     return res.status(400).json({ success: false, error: 'Music prompt is required.' });
   }
 
-  const user = ensureUserRecord(userId, userEmail, userName);
-  const reservation = reserveUserCredits(user, toolId, toolName, clientBalance);
+  const actor = await resolveExecutionActor(req, { userId, userEmail, userName });
+  const idemKey = requestId ? `${actor.userId}:${requestId}` : '';
+  if (idemKey) {
+    const cached = processedIdempotencyResults.get(idemKey);
+    if (cached) return res.status(cached.statusCode).json(cached.payload);
+  }
+
+  const reservation = await reserveActorCredits(actor, toolId, toolName, requestId);
   if (!reservation.ok) {
     return res.status(reservation.status).json({
       success: false,
       error: reservation.error,
-      creditsBalance: user.aiCreditsBalance,
+      creditsBalance: reservation.balanceAfter,
     });
   }
 
   const ai = getAiClient();
   if (!ai) {
-    const refundedBal = refundUserCredits(user, reservation.cost, toolName, 'GEMINI_API_KEY missing');
+    const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, 'GEMINI_API_KEY missing', requestId);
     updateProviderStatus('lyria_music', 'configuration_required', 'GEMINI_API_KEY is missing.');
     recordProviderUsage({
-      userId: user.id,
+      userId: actor.userId,
       providerId: 'lyria_music',
       endpoint: '/api/ai/music',
       unitsUsed: 0,
@@ -1736,7 +2227,7 @@ app.post('/api/ai/music', async (req, res) => {
     return res.status(503).json({
       success: false,
       status: 'configuration_required',
-      refunded: true,
+      refunded: reservation.cost > 0,
       creditsBalance: refundedBal,
       error: 'AI Music API is not configured (GEMINI_API_KEY missing in Secrets). Credits refunded.',
     });
@@ -1778,7 +2269,7 @@ app.post('/api/ai/music', async (req, res) => {
 
     updateProviderStatus('lyria_music', 'connected');
     recordProviderUsage({
-      userId: user.id,
+      userId: actor.userId,
       providerId: 'lyria_music',
       endpoint: '/api/ai/music',
       unitsUsed: 30,
@@ -1789,7 +2280,7 @@ app.post('/api/ai/music', async (req, res) => {
     });
 
     const historyItem = recordGenerationHistory({
-      userId: user.id,
+      userId: actor.userId,
       projectName: `AI Music: ${String(prompt).slice(0, 32)}`,
       projectType: 'audio',
       toolId,
@@ -1801,21 +2292,24 @@ app.post('/api/ai/music', async (req, res) => {
       usedCredits: reservation.cost,
     });
 
-    return res.json({
+    const payload = {
       success: true,
       audioDataUrl,
       lyrics,
+      bypassedCredits: reservation.bypassed,
       creditsUsed: reservation.cost,
-      creditsBalance: user.aiCreditsBalance,
+      creditsBalance: actor.serverUser.aiCreditsBalance,
       historyItem,
-    });
+    };
+    if (idemKey) processedIdempotencyResults.set(idemKey, { timestamp: Date.now(), statusCode: 200, payload });
+    return res.json(payload);
   } catch (err: any) {
     console.error('Lyria music error:', err);
     const errMsg = err?.message || 'AI music generation failed.';
-    const refundedBal = refundUserCredits(user, reservation.cost, toolName, errMsg);
+    const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, errMsg, requestId);
     updateProviderStatus('lyria_music', 'api_error', errMsg);
     recordProviderUsage({
-      userId: user.id,
+      userId: actor.userId,
       providerId: 'lyria_music',
       endpoint: '/api/ai/music',
       unitsUsed: 0,
@@ -1828,16 +2322,34 @@ app.post('/api/ai/music', async (req, res) => {
     return res.status(502).json({
       success: false,
       status: 'api_error',
-      refunded: true,
+      refunded: reservation.cost > 0,
       creditsBalance: refundedBal,
-      error: `${errMsg} (${reservation.cost} credits automatically refunded.)`,
+      error: `${errMsg}${reservation.cost > 0 ? ` (${reservation.cost} credits automatically refunded.)` : ''}`,
     });
   }
 });
 
 // ==========================================
-// AI Video Generation (Gemini Omni Flash via Interactions API)
+// AI Video Generation (Async Background Omni Flash + Job Polling)
 // ==========================================
+function extractVideoUrlFromInteraction(interaction: any): string | null {
+  const videoPart = interaction?.output_video;
+  if (videoPart?.data) {
+    return `data:${videoPart.mime_type || 'video/mp4'};base64,${videoPart.data}`;
+  }
+  if (videoPart?.uri) {
+    return String(videoPart.uri);
+  }
+  if (Array.isArray(interaction?.outputs)) {
+    for (const out of interaction.outputs) {
+      if (out?.type === 'video' && (out?.data || out?.uri)) {
+        return out.data ? `data:${out.mime_type || 'video/mp4'};base64,${out.data}` : String(out.uri);
+      }
+    }
+  }
+  return null;
+}
+
 app.post('/api/ai/video', async (req, res) => {
   const {
     prompt,
@@ -1848,34 +2360,40 @@ app.post('/api/ai/video', async (req, res) => {
     imageMimeType = 'image/png',
     toolId = 'ai_video_gen',
     toolName = 'AI Text-to-Video Generator',
-    userId = 'usr_c71289',
+    userId = 'usr_guest',
     userEmail,
     userName,
-    clientBalance,
+    requestId,
   } = req.body || {};
 
   if (!prompt || !String(prompt).trim()) {
     return res.status(400).json({ success: false, error: 'Video prompt is required.' });
   }
 
-  const user = ensureUserRecord(userId, userEmail, userName);
-  const reservation = reserveUserCredits(user, toolId, toolName, clientBalance);
+  const actor = await resolveExecutionActor(req, { userId, userEmail, userName });
+  const idemKey = requestId ? `${actor.userId}:${requestId}` : '';
+  if (idemKey) {
+    const cached = processedIdempotencyResults.get(idemKey);
+    if (cached) return res.status(cached.statusCode).json(cached.payload);
+  }
+
+  const reservation = await reserveActorCredits(actor, toolId, toolName, requestId);
   if (!reservation.ok) {
     return res.status(reservation.status).json({
       success: false,
       error: reservation.error,
-      creditsBalance: user.aiCreditsBalance,
+      creditsBalance: reservation.balanceAfter,
     });
   }
 
   const ai = getAiClient();
   if (!ai) {
-    const refundedBal = refundUserCredits(user, reservation.cost, toolName, 'GEMINI_API_KEY missing');
+    const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, 'GEMINI_API_KEY missing', requestId);
     updateProviderStatus('gemini_video', 'configuration_required', 'GEMINI_API_KEY is missing.');
     return res.status(503).json({
       success: false,
       status: 'configuration_required',
-      refunded: true,
+      refunded: reservation.cost > 0,
       creditsBalance: refundedBal,
       error: 'AI Video API is not configured (GEMINI_API_KEY missing in Secrets). Credits refunded.',
     });
@@ -1897,9 +2415,8 @@ app.post('/api/ai/video', async (req, res) => {
       {
         model: 'gemini-omni-1.2-flash',
         input: inputPayload,
-        background: false,
-        store: false,
-        stream: false,
+        background: true,
+        store: true,
         response_format: {
           type: 'video',
           aspect_ratio: aspectRatio === '9:16' ? '9:16' : '16:9',
@@ -1907,57 +2424,85 @@ app.post('/api/ai/video', async (req, res) => {
           resolution: String(resolution || '720p'),
         },
       } as any,
-      { timeout: 300000 }
+      { timeout: 45000 }
     );
 
-    const videoPart = interaction?.output_video;
-    if (!videoPart || (!videoPart.data && !videoPart.uri)) {
-      throw new Error('Video generation returned no output. A billing-enabled GEMINI_API_KEY is required for Omni Flash.');
+    const immediateVideoUrl = extractVideoUrlFromInteraction(interaction);
+    const jobId = String(interaction?.id || `vid_${Date.now()}`);
+
+    if (immediateVideoUrl) {
+      updateProviderStatus('gemini_video', 'connected');
+      recordProviderUsage({
+        userId: actor.userId,
+        providerId: 'gemini_video',
+        endpoint: '/api/ai/video',
+        unitsUsed: 1,
+        unitType: 'clip',
+        estimatedCostUSD: 0.25,
+        vizoraCreditsCharged: reservation.cost,
+        status: 'success',
+      });
+
+      const historyItem = recordGenerationHistory({
+        userId: actor.userId,
+        projectName: `AI Video: ${String(prompt).slice(0, 32)}`,
+        projectType: 'video',
+        toolId,
+        toolName,
+        prompt: String(prompt),
+        previewUrl: immediateVideoUrl.startsWith('data:') ? undefined : immediateVideoUrl,
+        outputText: `Generated ${aspectRatio} ${resolution} AI video clip.`,
+        status: 'completed',
+        usedCredits: reservation.cost,
+      });
+
+      const payload = {
+        success: true,
+        status: 'completed',
+        jobId,
+        videoUrl: immediateVideoUrl,
+        bypassedCredits: reservation.bypassed,
+        creditsUsed: reservation.cost,
+        creditsBalance: actor.serverUser.aiCreditsBalance,
+        historyItem,
+      };
+      if (idemKey) processedIdempotencyResults.set(idemKey, { timestamp: Date.now(), statusCode: 200, payload });
+      return res.json(payload);
     }
 
-    const videoUrl = videoPart.data
-      ? `data:${videoPart.mime_type || 'video/mp4'};base64,${videoPart.data}`
-      : String(videoPart.uri);
-
-    updateProviderStatus('gemini_video', 'connected');
-    recordProviderUsage({
-      userId: user.id,
-      providerId: 'gemini_video',
-      endpoint: '/api/ai/video',
-      unitsUsed: 1,
-      unitType: 'clip',
-      estimatedCostUSD: 0.25,
-      vizoraCreditsCharged: reservation.cost,
-      status: 'success',
-    });
-
-    const historyItem = recordGenerationHistory({
-      userId: user.id,
-      projectName: `AI Video: ${String(prompt).slice(0, 32)}`,
-      projectType: 'video',
+    // Store async background job metadata for polling via GET /api/ai/jobs/:jobId
+    serverState.aiVideoJobs[jobId] = {
+      jobId,
+      interactionId: jobId,
+      userId: actor.userId,
+      isAdmin: actor.isAdmin,
       toolId,
       toolName,
+      cost: reservation.cost,
       prompt: String(prompt),
-      previewUrl: videoUrl.startsWith('data:') ? undefined : videoUrl,
-      outputText: `Generated ${aspectRatio} ${resolution} AI video clip.`,
-      status: 'completed',
-      usedCredits: reservation.cost,
-    });
+      aspectRatio: String(aspectRatio),
+      resolution: String(resolution),
+      requestId,
+      status: 'processing',
+      createdAt: new Date().toISOString(),
+    };
+    persistServerState();
 
     return res.json({
       success: true,
-      videoUrl,
+      status: 'processing',
+      jobId,
+      bypassedCredits: reservation.bypassed,
       creditsUsed: reservation.cost,
-      creditsBalance: user.aiCreditsBalance,
-      historyItem,
+      creditsBalance: actor.serverUser.aiCreditsBalance,
     });
   } catch (err: any) {
     console.error('Gemini Omni Video error:', err);
     const errMsg = err?.message || 'AI video generation failed.';
-    const refundedBal = refundUserCredits(user, reservation.cost, toolName, errMsg);
+    const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, errMsg, requestId);
     updateProviderStatus('gemini_video', 'api_error', errMsg);
     recordProviderUsage({
-      userId: user.id,
+      userId: actor.userId,
       providerId: 'gemini_video',
       endpoint: '/api/ai/video',
       unitsUsed: 0,
@@ -1970,9 +2515,133 @@ app.post('/api/ai/video', async (req, res) => {
     return res.status(502).json({
       success: false,
       status: 'api_error',
-      refunded: true,
+      refunded: reservation.cost > 0,
       creditsBalance: refundedBal,
-      error: `${errMsg} (${reservation.cost} credits automatically refunded.)`,
+      error: `${errMsg}${reservation.cost > 0 ? ` (${reservation.cost} credits automatically refunded.)` : ''}`,
+    });
+  }
+});
+
+app.get('/api/ai/jobs/:jobId', async (req, res) => {
+  const { jobId } = req.params;
+  if (!jobId) {
+    return res.status(400).json({ success: false, error: 'Missing jobId parameter.' });
+  }
+
+  const job = serverState.aiVideoJobs[jobId];
+  if (job?.status === 'completed' && job.videoUrl) {
+    const actor = await resolveExecutionActor(req, { userId: job.userId });
+    return res.json({
+      success: true,
+      status: 'completed',
+      jobId,
+      videoUrl: job.videoUrl,
+      creditsBalance: actor.serverUser.aiCreditsBalance,
+    });
+  }
+  if (job?.status === 'failed') {
+    const actor = await resolveExecutionActor(req, { userId: job.userId });
+    return res.json({
+      success: true,
+      status: 'failed',
+      jobId,
+      refunded: job.cost > 0,
+      creditsBalance: actor.serverUser.aiCreditsBalance,
+      error: job.errorMessage || 'Video generation failed.',
+    });
+  }
+
+  const ai = getAiClient();
+  if (!ai) {
+    return res.status(503).json({ success: false, error: 'GEMINI_API_KEY is not configured.' });
+  }
+
+  try {
+    const interaction: any = await (ai.interactions as any).get(jobId);
+    const rawStatus = String(interaction?.status || '').toLowerCase();
+    const videoUrl = extractVideoUrlFromInteraction(interaction);
+
+    if (videoUrl || rawStatus === 'completed') {
+      if (!videoUrl) {
+        throw new Error('Completed video interaction contained no video stream.');
+      }
+      updateProviderStatus('gemini_video', 'connected');
+      if (job) {
+        job.status = 'completed';
+        job.videoUrl = videoUrl;
+        recordProviderUsage({
+          userId: job.userId,
+          providerId: 'gemini_video',
+          endpoint: '/api/ai/video',
+          unitsUsed: 1,
+          unitType: 'clip',
+          estimatedCostUSD: 0.25,
+          vizoraCreditsCharged: job.cost,
+          status: 'success',
+        });
+        const historyItem = recordGenerationHistory({
+          userId: job.userId,
+          projectName: `AI Video: ${job.prompt.slice(0, 32)}`,
+          projectType: 'video',
+          toolId: job.toolId,
+          toolName: job.toolName,
+          prompt: job.prompt,
+          previewUrl: videoUrl.startsWith('data:') ? undefined : videoUrl,
+          outputText: `Generated ${job.aspectRatio} ${job.resolution} AI video clip.`,
+          status: 'completed',
+          usedCredits: job.cost,
+        });
+        persistServerState();
+        const actor = await resolveExecutionActor(req, { userId: job.userId });
+        return res.json({
+          success: true,
+          status: 'completed',
+          jobId,
+          videoUrl,
+          creditsBalance: actor.serverUser.aiCreditsBalance,
+          historyItem,
+        });
+      }
+      return res.json({ success: true, status: 'completed', jobId, videoUrl });
+    }
+
+    if (rawStatus === 'failed' || rawStatus === 'cancelled') {
+      const errMsg = interaction?.error?.message || 'AI video job failed.';
+      let refundedBal: number | undefined;
+      if (job) {
+        job.status = 'failed';
+        job.errorMessage = errMsg;
+        const actor = await resolveExecutionActor(req, { userId: job.userId });
+        if (job.isAdmin) actor.isAdmin = true;
+        refundedBal = await refundActorCredits(actor, job.cost, job.toolName, errMsg, job.requestId);
+        recordGenerationHistory({
+          userId: job.userId,
+          projectName: `AI Video: ${job.prompt.slice(0, 32)}`,
+          projectType: 'video',
+          toolId: job.toolId,
+          toolName: job.toolName,
+          prompt: job.prompt,
+          status: 'refunded',
+          errorMessage: errMsg,
+          usedCredits: 0,
+        });
+        persistServerState();
+      }
+      return res.json({
+        success: true,
+        status: 'failed',
+        jobId,
+        refunded: Boolean(job && job.cost > 0),
+        creditsBalance: refundedBal,
+        error: `${errMsg}${job && job.cost > 0 ? ` (${job.cost} credits automatically refunded.)` : ''}`,
+      });
+    }
+
+    return res.json({ success: true, status: 'processing', jobId });
+  } catch (err: any) {
+    return res.status(502).json({
+      success: false,
+      error: err?.message || 'Failed to poll AI video job.',
     });
   }
 });
@@ -2019,1051 +2688,785 @@ app.post('/api/assistant/plan', async (req, res) => {
 });
 
 // ==========================================
-// Official ElevenLabs REST API Routes (Server-Side Key Only)
+// Gemini Multi-Speaker Dialogue Synthesis (Replaces ElevenLabs Audio Suite)
 // ==========================================
-const ELEVENLABS_BASE = 'https://api.elevenlabs.io/v1';
-
-app.get('/api/elevenlabs/status', async (_req, res) => {
-  const apiKey = getElevenLabsApiKey();
-  if (!apiKey) {
-    return res.json({
-      success: true,
-      configured: false,
-      subscription: null,
-      message: 'ELEVENLABS_API_KEY is not configured in server Secrets.',
-    });
-  }
-
-  try {
-    const resp = await fetch(`${ELEVENLABS_BASE}/user/subscription`, {
-      headers: { 'xi-api-key': apiKey },
-    });
-    if (!resp.ok) {
-      const errText = await resp.text();
-      updateProviderStatus('elevenlabs_tts', 'api_error', `HTTP ${resp.status}: ${errText}`);
-      return res.json({
-        success: true,
-        configured: true,
-        connected: false,
-        subscription: null,
-        error: `ElevenLabs API error (${resp.status}): ${errText}`,
-      });
-    }
-    const sub = await resp.json();
-    updateProviderStatus('elevenlabs_tts', 'connected');
-    updateProviderStatus('elevenlabs_sfx', 'connected');
-    updateProviderStatus('elevenlabs_clone', 'connected');
-    return res.json({
-      success: true,
-      configured: true,
-      connected: true,
-      subscription: sub,
-    });
-  } catch (err: any) {
-    return res.json({
-      success: true,
-      configured: true,
-      connected: false,
-      subscription: null,
-      error: err?.message || 'Network error reaching ElevenLabs.',
-    });
-  }
-});
-
-app.get('/api/elevenlabs/voices', async (_req, res) => {
-  const apiKey = getElevenLabsApiKey();
-  if (!apiKey) {
-    return res.json({
-      success: true,
-      configured: false,
-      voices: [],
-      subscription: null,
-      message: 'ELEVENLABS_API_KEY is not configured in server Secrets.',
-    });
-  }
-
-  try {
-    const [voicesResp, subResp] = await Promise.all([
-      fetch(`${ELEVENLABS_BASE}/voices`, { headers: { 'xi-api-key': apiKey } }),
-      fetch(`${ELEVENLABS_BASE}/user/subscription`, { headers: { 'xi-api-key': apiKey } }),
-    ]);
-
-    if (!voicesResp.ok) {
-      const errTxt = await voicesResp.text();
-      updateProviderStatus('elevenlabs_tts', 'api_error', errTxt);
-      return res.status(voicesResp.status).json({
-        success: false,
-        configured: true,
-        error: `ElevenLabs voices fetch failed (${voicesResp.status}): ${errTxt}`,
-      });
-    }
-
-    const voicesData = await voicesResp.json();
-    const subscription = subResp.ok ? await subResp.json() : null;
-    updateProviderStatus('elevenlabs_tts', 'connected');
-
-    return res.json({
-      success: true,
-      configured: true,
-      voices: voicesData.voices || [],
-      subscription,
-    });
-  } catch (err: any) {
-    return res.status(502).json({
-      success: false,
-      configured: true,
-      error: err?.message || 'Failed to fetch ElevenLabs voices.',
-    });
-  }
-});
-
-app.post('/api/elevenlabs/tts', async (req, res) => {
-  const {
-    text,
-    voiceId,
-    voiceName = 'ElevenLabs Voice',
-    modelId = 'eleven_multilingual_v2',
-    stability = 0.5,
-    similarityBoost = 0.75,
-    style = 0.25,
-    useSpeakerBoost = true,
-    userId = 'usr_c71289',
-    userEmail,
-    userName,
-    clientBalance,
-  } = req.body || {};
-
-  if (!text || !String(text).trim()) {
-    return res.status(400).json({ success: false, error: 'Text script is required.' });
-  }
-  if (!voiceId || !String(voiceId).trim()) {
-    return res.status(400).json({ success: false, error: 'A valid ElevenLabs voiceId is required.' });
-  }
-
-  const toolId = 'elevenlabs_tts';
-  const toolName = 'ElevenLabs Ultra-Realistic TTS';
-  const user = ensureUserRecord(userId, userEmail, userName);
-  const reservation = reserveUserCredits(user, toolId, toolName, clientBalance);
-  if (!reservation.ok) {
-    return res.status(reservation.status).json({
-      success: false,
-      error: reservation.error,
-      creditsBalance: user.aiCreditsBalance,
-    });
-  }
-
-  const apiKey = getElevenLabsApiKey();
-  if (!apiKey) {
-    const refundedBal = refundUserCredits(user, reservation.cost, toolName, 'ELEVENLABS_API_KEY missing');
-    updateProviderStatus('elevenlabs_tts', 'configuration_required', 'ELEVENLABS_API_KEY missing.');
-    return res.status(503).json({
-      success: false,
-      status: 'configuration_required',
-      refunded: true,
-      creditsBalance: refundedBal,
-      error: 'ELEVENLABS_API_KEY is not configured in Secrets. Credits automatically refunded.',
-    });
-  }
-
-  try {
-    const resp = await fetch(
-      `${ELEVENLABS_BASE}/text-to-speech/${encodeURIComponent(String(voiceId).trim())}`,
-      {
-        method: 'POST',
-        headers: {
-          'xi-api-key': apiKey,
-          'Content-Type': 'application/json',
-          Accept: 'audio/mpeg',
-        },
-        body: JSON.stringify({
-          text: String(text).trim(),
-          model_id: modelId,
-          voice_settings: {
-            stability: Number(stability),
-            similarity_boost: Number(similarityBoost),
-            style: Number(style),
-            use_speaker_boost: Boolean(useSpeakerBoost),
-          },
-        }),
-      }
-    );
-
-    if (!resp.ok) {
-      const errTxt = await resp.text();
-      throw new Error(`ElevenLabs TTS (${resp.status}): ${errTxt}`);
-    }
-
-    const buf = Buffer.from(await resp.arrayBuffer());
-    const audioDataUrl = `data:audio/mpeg;base64,${buf.toString('base64')}`;
-    const chars = String(text).trim().length;
-
-    updateProviderStatus('elevenlabs_tts', 'connected');
-    recordProviderUsage({
-      userId: user.id,
-      providerId: 'elevenlabs_tts',
-      endpoint: '/api/elevenlabs/tts',
-      unitsUsed: chars,
-      unitType: 'chars',
-      estimatedCostUSD: Number(((chars / 1000) * 0.18).toFixed(4)),
-      vizoraCreditsCharged: reservation.cost,
-      status: 'success',
-    });
-
-    const historyItem = recordGenerationHistory({
-      userId: user.id,
-      projectName: `ElevenLabs (${voiceName}): ${String(text).slice(0, 30)}`,
-      projectType: 'audio',
-      toolId,
-      toolName,
-      prompt: String(text),
-      previewUrl: audioDataUrl,
-      outputText: `Synthesized via ${modelId} (${voiceName})`,
-      status: 'completed',
-      usedCredits: reservation.cost,
-    });
-
-    return res.json({
-      success: true,
-      audioDataUrl,
-      creditsUsed: reservation.cost,
-      creditsBalance: user.aiCreditsBalance,
-      historyItem,
-    });
-  } catch (err: any) {
-    const errMsg = err?.message || 'ElevenLabs TTS failed.';
-    const refundedBal = refundUserCredits(user, reservation.cost, toolName, errMsg);
-    updateProviderStatus('elevenlabs_tts', 'api_error', errMsg);
-    recordProviderUsage({
-      userId: user.id,
-      providerId: 'elevenlabs_tts',
-      endpoint: '/api/elevenlabs/tts',
-      unitsUsed: 0,
-      unitType: 'chars',
-      estimatedCostUSD: 0,
-      vizoraCreditsCharged: 0,
-      status: 'refunded',
-      errorMessage: errMsg,
-    });
-    return res.status(502).json({
-      success: false,
-      refunded: true,
-      creditsBalance: refundedBal,
-      error: `${errMsg} (${reservation.cost} credits automatically refunded.)`,
-    });
-  }
-});
-
-app.post('/api/elevenlabs/dialogue', async (req, res) => {
+app.post('/api/ai/dialogue', async (req, res) => {
   const {
     turns,
-    modelId = 'eleven_multilingual_v2',
-    userId = 'usr_c71289',
+    language = 'English',
+    toolId = 'ai_dialogue_gen',
+    toolName = 'AI Multi-Speaker Dialogue (Gemini)',
+    userId = 'usr_guest',
     userEmail,
     userName,
-    clientBalance,
+    requestId,
   } = req.body || {};
 
   if (!Array.isArray(turns) || turns.length === 0) {
     return res.status(400).json({ success: false, error: 'Dialogue turns array is required.' });
   }
 
-  const cleanTurns = turns.filter((t: any) => t?.voiceId && String(t?.text || '').trim());
+  const cleanTurns = turns
+    .map((t: any) => ({
+      speaker: String(t?.speaker || 'Speaker').trim(),
+      voice: String(t?.voice || t?.voiceId || 'Kore').trim(),
+      text: String(t?.text || '').trim(),
+    }))
+    .filter((t) => t.text.length > 0);
+
   if (cleanTurns.length === 0) {
-    return res.status(400).json({ success: false, error: 'Each turn must specify a voiceId and text.' });
+    return res.status(400).json({ success: false, error: 'At least one dialogue line with text is required.' });
   }
 
-  const toolId = 'elevenlabs_tts';
-  const toolName = 'ElevenLabs Multi-Speaker Dialogue';
-  const user = ensureUserRecord(userId, userEmail, userName);
-  const reservation = reserveUserCredits(user, toolId, toolName, clientBalance);
+  const actor = await resolveExecutionActor(req, { userId, userEmail, userName });
+  const idemKey = requestId ? `${actor.userId}:${requestId}` : '';
+  if (idemKey) {
+    const cached = processedIdempotencyResults.get(idemKey);
+    if (cached) return res.status(cached.statusCode).json(cached.payload);
+  }
+
+  const reservation = await reserveActorCredits(actor, toolId, toolName, requestId);
   if (!reservation.ok) {
     return res.status(reservation.status).json({
       success: false,
       error: reservation.error,
-      creditsBalance: user.aiCreditsBalance,
+      creditsBalance: reservation.balanceAfter,
     });
   }
 
-  const apiKey = getElevenLabsApiKey();
-  if (!apiKey) {
-    const refundedBal = refundUserCredits(user, reservation.cost, toolName, 'ELEVENLABS_API_KEY missing');
-    return res.status(503).json({
-      success: false,
-      refunded: true,
-      creditsBalance: refundedBal,
-      error: 'ELEVENLABS_API_KEY is not configured in Secrets. Credits refunded.',
-    });
-  }
-
-  try {
-    const segments: Array<{ speaker: string; voiceId: string; text: string; audioDataUrl: string }> = [];
-    const combinedBuffers: Buffer[] = [];
-    let totalChars = 0;
-
-    for (const turn of cleanTurns) {
-      const lineText = String(turn.text).trim();
-      totalChars += lineText.length;
-      const resp = await fetch(
-        `${ELEVENLABS_BASE}/text-to-speech/${encodeURIComponent(String(turn.voiceId).trim())}`,
-        {
-          method: 'POST',
-          headers: {
-            'xi-api-key': apiKey,
-            'Content-Type': 'application/json',
-            Accept: 'audio/mpeg',
-          },
-          body: JSON.stringify({
-            text: lineText,
-            model_id: modelId,
-            voice_settings: { stability: 0.5, similarity_boost: 0.75, style: 0.3, use_speaker_boost: true },
-          }),
-        }
-      );
-      if (!resp.ok) {
-        const errTxt = await resp.text();
-        throw new Error(`Dialogue turn failed (${resp.status}): ${errTxt}`);
-      }
-      const buf = Buffer.from(await resp.arrayBuffer());
-      combinedBuffers.push(buf);
-      segments.push({
-        speaker: String(turn.speaker || 'Speaker'),
-        voiceId: String(turn.voiceId),
-        text: lineText,
-        audioDataUrl: `data:audio/mpeg;base64,${buf.toString('base64')}`,
-      });
-    }
-
-    const combinedAudioDataUrl = `data:audio/mpeg;base64,${Buffer.concat(combinedBuffers).toString('base64')}`;
-    recordProviderUsage({
-      userId: user.id,
-      providerId: 'elevenlabs_tts',
-      endpoint: '/api/elevenlabs/dialogue',
-      unitsUsed: totalChars,
-      unitType: 'chars',
-      estimatedCostUSD: Number(((totalChars / 1000) * 0.18).toFixed(4)),
-      vizoraCreditsCharged: reservation.cost,
-      status: 'success',
-    });
-
-    const historyItem = recordGenerationHistory({
-      userId: user.id,
-      projectName: `Multi-Speaker Dialogue (${segments.length} lines)`,
-      projectType: 'audio',
-      toolId,
-      toolName,
-      prompt: segments.map((s) => `${s.speaker}: ${s.text}`).join('\n'),
-      previewUrl: combinedAudioDataUrl,
-      outputText: `${segments.length} dialogue segments synthesized.`,
-      status: 'completed',
-      usedCredits: reservation.cost,
-    });
-
-    return res.json({
-      success: true,
-      segments,
-      combinedAudioDataUrl,
-      creditsUsed: reservation.cost,
-      creditsBalance: user.aiCreditsBalance,
-      historyItem,
-    });
-  } catch (err: any) {
-    const errMsg = err?.message || 'Multi-speaker synthesis failed.';
-    const refundedBal = refundUserCredits(user, reservation.cost, toolName, errMsg);
-    return res.status(502).json({
-      success: false,
-      refunded: true,
-      creditsBalance: refundedBal,
-      error: `${errMsg} (${reservation.cost} credits automatically refunded.)`,
-    });
-  }
-});
-
-app.post('/api/elevenlabs/sfx', async (req, res) => {
-  const {
-    prompt,
-    durationSeconds = 4,
-    promptInfluence = 0.4,
-    userId = 'usr_c71289',
-    userEmail,
-    userName,
-    clientBalance,
-  } = req.body || {};
-
-  if (!prompt || !String(prompt).trim()) {
-    return res.status(400).json({ success: false, error: 'Sound effect prompt is required.' });
-  }
-
-  const toolId = 'elevenlabs_sfx';
-  const toolName = 'ElevenLabs Sound Effects Generator';
-  const user = ensureUserRecord(userId, userEmail, userName);
-  const reservation = reserveUserCredits(user, toolId, toolName, clientBalance);
-  if (!reservation.ok) {
-    return res.status(reservation.status).json({
-      success: false,
-      error: reservation.error,
-      creditsBalance: user.aiCreditsBalance,
-    });
-  }
-
-  const apiKey = getElevenLabsApiKey();
-  if (!apiKey) {
-    const refundedBal = refundUserCredits(user, reservation.cost, toolName, 'ELEVENLABS_API_KEY missing');
-    updateProviderStatus('elevenlabs_sfx', 'configuration_required', 'ELEVENLABS_API_KEY missing.');
+  const ai = getAiClient();
+  if (!ai) {
+    const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, 'GEMINI_API_KEY missing', requestId);
+    updateProviderStatus('gemini_tts', 'configuration_required', 'GEMINI_API_KEY is missing.');
     return res.status(503).json({
       success: false,
       status: 'configuration_required',
-      refunded: true,
+      refunded: reservation.cost > 0,
       creditsBalance: refundedBal,
-      error: 'ELEVENLABS_API_KEY is not configured in Secrets. Credits refunded.',
+      error: 'Gemini Speech API is not configured (GEMINI_API_KEY missing). Credits refunded.',
     });
   }
 
   try {
-    const resp = await fetch(`${ELEVENLABS_BASE}/sound-generation`, {
-      method: 'POST',
-      headers: {
-        'xi-api-key': apiKey,
-        'Content-Type': 'application/json',
-        Accept: 'audio/mpeg',
-      },
-      body: JSON.stringify({
-        text: String(prompt).trim(),
-        duration_seconds: Math.min(22, Math.max(0.5, Number(durationSeconds) || 4)),
-        prompt_influence: Math.min(1, Math.max(0, Number(promptInfluence) || 0.4)),
-      }),
-    });
+    const speakerVoiceMap = new Map<string, string>();
+    for (const turn of cleanTurns) {
+      if (!speakerVoiceMap.has(turn.speaker)) {
+        speakerVoiceMap.set(turn.speaker, turn.voice || 'Kore');
+      }
+    }
+    const uniqueSpeakers = Array.from(speakerVoiceMap.entries()).slice(0, 2);
+    const scriptBody = cleanTurns.map((t) => `${t.speaker}: ${t.text}`).join('\n');
 
-    if (!resp.ok) {
-      const errTxt = await resp.text();
-      throw new Error(`ElevenLabs SFX (${resp.status}): ${errTxt}`);
+    let base64Audio: string | undefined;
+    if (uniqueSpeakers.length >= 2) {
+      const response = await withRetry(() =>
+        ai.models.generateContent({
+          model: 'gemini-3.8-flash-tts',
+          contents: `TTS the following ${language} conversation naturally:\n${scriptBody}`,
+          config: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              multiSpeakerVoiceConfig: {
+                speakerVoiceConfigs: uniqueSpeakers.map(([speaker, voiceName]) => ({
+                  speaker,
+                  voiceConfig: { prebuiltVoiceConfig: { voiceName } },
+                })),
+              },
+            },
+          },
+        })
+      );
+      base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+    } else {
+      const response = await withRetry(() =>
+        ai.models.generateContent({
+          model: 'gemini-3.8-flash-lite-tts',
+          contents: scriptBody,
+          config: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: uniqueSpeakers[0]?.[1] || 'Kore' },
+              },
+            },
+          },
+        })
+      );
+      base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
     }
 
-    const buf = Buffer.from(await resp.arrayBuffer());
-    const audioDataUrl = `data:audio/mpeg;base64,${buf.toString('base64')}`;
+    if (!base64Audio) {
+      throw new Error('Gemini Dialogue TTS did not return audio waveform data.');
+    }
 
-    updateProviderStatus('elevenlabs_sfx', 'connected');
+    const audioDataUrl = `data:audio/wav;base64,${base64Audio}`;
+    updateProviderStatus('gemini_tts', 'connected');
     recordProviderUsage({
-      userId: user.id,
-      providerId: 'elevenlabs_sfx',
-      endpoint: '/api/elevenlabs/sfx',
-      unitsUsed: Number(durationSeconds) || 4,
-      unitType: 'seconds',
-      estimatedCostUSD: 0.05,
+      userId: actor.userId,
+      providerId: 'gemini_tts',
+      endpoint: '/api/ai/dialogue',
+      unitsUsed: scriptBody.length,
+      unitType: 'chars',
+      estimatedCostUSD: Number(((scriptBody.length / 1000) * 0.015).toFixed(4)),
       vizoraCreditsCharged: reservation.cost,
       status: 'success',
     });
 
     const historyItem = recordGenerationHistory({
-      userId: user.id,
-      projectName: `SFX: ${String(prompt).slice(0, 32)}`,
+      userId: actor.userId,
+      projectName: `Multi-Speaker Dialogue (${cleanTurns.length} lines)`,
       projectType: 'audio',
       toolId,
       toolName,
-      prompt: String(prompt),
+      prompt: scriptBody,
       previewUrl: audioDataUrl,
-      outputText: `${durationSeconds}s cinematic sound effect generated.`,
+      outputText: `${cleanTurns.length} dialogue lines synthesized via Gemini Speech.`,
       status: 'completed',
       usedCredits: reservation.cost,
     });
 
-    return res.json({
+    const payload = {
       success: true,
       audioDataUrl,
+      bypassedCredits: reservation.bypassed,
       creditsUsed: reservation.cost,
-      creditsBalance: user.aiCreditsBalance,
+      creditsBalance: actor.serverUser.aiCreditsBalance,
       historyItem,
-    });
+    };
+    if (idemKey) processedIdempotencyResults.set(idemKey, { timestamp: Date.now(), statusCode: 200, payload });
+    return res.json(payload);
   } catch (err: any) {
-    const errMsg = err?.message || 'Sound effect generation failed.';
-    const refundedBal = refundUserCredits(user, reservation.cost, toolName, errMsg);
-    updateProviderStatus('elevenlabs_sfx', 'api_error', errMsg);
+    const errMsg = err?.message || 'Multi-speaker synthesis failed.';
+    const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, errMsg, requestId);
+    updateProviderStatus('gemini_tts', 'api_error', errMsg);
     return res.status(502).json({
       success: false,
-      refunded: true,
+      refunded: reservation.cost > 0,
       creditsBalance: refundedBal,
-      error: `${errMsg} (${reservation.cost} credits automatically refunded.)`,
+      error: `${errMsg}${reservation.cost > 0 ? ` (${reservation.cost} credits automatically refunded.)` : ''}`,
     });
   }
 });
 
-app.post('/api/elevenlabs/voice-design', async (req, res) => {
-  const {
-    voiceDescription,
-    sampleText,
-    userId = 'usr_c71289',
-    userEmail,
-    userName,
-    clientBalance,
-  } = req.body || {};
-
-  if (!voiceDescription || !String(voiceDescription).trim()) {
-    return res.status(400).json({ success: false, error: 'Voice description is required.' });
+// ==========================================
+// VIZORA AI AUDIO STUDIO (ElevenLabs TTS + Gemini Ad Script Writer)
+// ==========================================
+const AUDIO_STUDIO_MODELS: Record<
+  string,
+  {
+    id: string;
+    name: string;
+    description: string;
+    supportsSpeed: boolean;
+    supportsStability: boolean;
+    supportsSimilarityBoost: boolean;
+    supportsStyle: boolean;
+    supportsSpeakerBoost: boolean;
   }
+> = {
+  eleven_multilingual_v2: {
+    id: 'eleven_multilingual_v2',
+    name: 'Eleven Multilingual v2',
+    description: 'Best expressive quality for Hindi, Hinglish & English voiceovers',
+    supportsSpeed: true,
+    supportsStability: true,
+    supportsSimilarityBoost: true,
+    supportsStyle: true,
+    supportsSpeakerBoost: true,
+  },
+  eleven_flash_v2_5: {
+    id: 'eleven_flash_v2_5',
+    name: 'Eleven Flash v2.5',
+    description: 'Ultra-low latency multilingual speech generation',
+    supportsSpeed: true,
+    supportsStability: true,
+    supportsSimilarityBoost: true,
+    supportsStyle: false,
+    supportsSpeakerBoost: false,
+  },
+  eleven_turbo_v2_5: {
+    id: 'eleven_turbo_v2_5',
+    name: 'Eleven Turbo v2.5',
+    description: 'Balanced latency & studio crispness for commercial spots',
+    supportsSpeed: true,
+    supportsStability: true,
+    supportsSimilarityBoost: true,
+    supportsStyle: false,
+    supportsSpeakerBoost: true,
+  },
+};
 
-  const toolId = 'elevenlabs_tts';
-  const toolName = 'ElevenLabs AI Voice Design';
-  const user = ensureUserRecord(userId, userEmail, userName);
-  const reservation = reserveUserCredits(user, toolId, toolName, clientBalance);
-  if (!reservation.ok) {
-    return res.status(reservation.status).json({
-      success: false,
-      error: reservation.error,
-      creditsBalance: user.aiCreditsBalance,
-    });
-  }
+const CURATED_ELEVENLABS_VOICES: Array<{
+  voiceId: string;
+  name: string;
+  gender: 'female' | 'male';
+  accent: string;
+  languages: Array<'Hindi' | 'English' | 'Hinglish'>;
+  category: string;
+  description: string;
+}> = [
+  {
+    voiceId: 'EXAVITQu4vr4xnSDxMaL',
+    name: 'Sarah',
+    gender: 'female',
+    accent: 'Warm Studio Neutral',
+    languages: ['Hindi', 'Hinglish', 'English'],
+    category: 'Narration & Commercial',
+    description: 'Confident, polished female presenter ideal for brand ads & explainers',
+  },
+  {
+    voiceId: '21m00Tcm4TlvDq8ikWAM',
+    name: 'Rachel',
+    gender: 'female',
+    accent: 'Crisp Editorial',
+    languages: ['English', 'Hinglish', 'Hindi'],
+    category: 'Storytelling & Tutorials',
+    description: 'Calm, articulate female voice for product walkthroughs & narration',
+  },
+  {
+    voiceId: 'FGY2WhTYpPnrIDTdsKH5',
+    name: 'Laura',
+    gender: 'female',
+    accent: 'Upbeat Social',
+    languages: ['Hinglish', 'English', 'Hindi'],
+    category: 'Reels & Social Ads',
+    description: 'Energetic, friendly tone built for short-form reels and promo hooks',
+  },
+  {
+    voiceId: 'XB0fDUnXU5powFXDhCwa',
+    name: 'Charlotte',
+    gender: 'female',
+    accent: 'Expressive Cinematic',
+    languages: ['English', 'Hindi', 'Hinglish'],
+    category: 'Luxury & Brand Films',
+    description: 'Rich, warm expressive delivery for high-retention storytelling',
+  },
+  {
+    voiceId: 'pNInz6obpgDQGcFmaJgB',
+    name: 'Adam',
+    gender: 'male',
+    accent: 'Deep Broadcast',
+    languages: ['Hindi', 'Hinglish', 'English'],
+    category: 'Commercial & Trailers',
+    description: 'Authoritative deep male voice for bold product launches & trailers',
+  },
+  {
+    voiceId: 'TX3LPaxmHKxFdv7VOQHJ',
+    name: 'Liam',
+    gender: 'male',
+    accent: 'Modern Conversational',
+    languages: ['Hinglish', 'English', 'Hindi'],
+    category: 'Tech & SaaS Ads',
+    description: 'Approachable, crisp young male voice for SaaS demos & D2C ads',
+  },
+  {
+    voiceId: 'CwhRBWXzGAHq8TQ4Fs17',
+    name: 'Roger',
+    gender: 'male',
+    accent: 'Confident Executive',
+    languages: ['English', 'Hinglish', 'Hindi'],
+    category: 'Corporate & Explainer',
+    description: 'Smooth persuasive baritone suited for business & finance promos',
+  },
+  {
+    voiceId: 'nPczCjzI2devNBz1zQrb',
+    name: 'Brian',
+    gender: 'male',
+    accent: 'Warm Documentary',
+    languages: ['Hindi', 'English', 'Hinglish'],
+    category: 'Audiobooks & Docs',
+    description: 'Grounded, reassuring narrator cadence with clear Hindi & English diction',
+  },
+];
 
-  const apiKey = getElevenLabsApiKey();
-  if (!apiKey) {
-    const refundedBal = refundUserCredits(user, reservation.cost, toolName, 'ELEVENLABS_API_KEY missing');
-    return res.status(503).json({
-      success: false,
-      refunded: true,
-      creditsBalance: refundedBal,
-      error: 'ELEVENLABS_API_KEY is not configured in Secrets. Credits refunded.',
-    });
-  }
+app.get('/api/ai-audio-studio/voices', async (_req, res) => {
+  const elevenKey = (process.env.ELEVENLABS_API_KEY || '').trim();
+  const elevenLabsConfigured = elevenKey.length > 10;
+  const supabaseConfigured = Boolean(getSupabaseAdmin());
+  const geminiConfigured = hasConfiguredGeminiKey();
 
-  try {
-    const previewScript =
-      String(sampleText || '').trim() ||
-      'Welcome to Vizora Creative Studio. Where ideas transform into cinematic stories effortlessly.';
-    const resp = await fetch(`${ELEVENLABS_BASE}/text-to-voice/create-previews`, {
-      method: 'POST',
-      headers: {
-        'xi-api-key': apiKey,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        voice_description: String(voiceDescription).trim(),
-        text: previewScript.length < 100 ? `${previewScript} Craft videos, voiceovers, posters, and campaigns all in one place.` : previewScript,
-      }),
-    });
-
-    if (!resp.ok) {
-      const errTxt = await resp.text();
-      throw new Error(`ElevenLabs Voice Design (${resp.status}): ${errTxt}`);
+  let voices = [...CURATED_ELEVENLABS_VOICES];
+  if (elevenLabsConfigured) {
+    try {
+      const upstream = await fetch('https://api.elevenlabs.io/v1/voices', {
+        headers: { 'xi-api-key': elevenKey },
+      });
+      if (upstream.ok) {
+        const payload: any = await upstream.json();
+        const remoteVoices: any[] = Array.isArray(payload?.voices) ? payload.voices : [];
+        const existingIds = new Set(voices.map((v) => v.voiceId));
+        for (const rv of remoteVoices) {
+          if (!rv?.voice_id || existingIds.has(rv.voice_id)) continue;
+          const rawGender = String(rv?.labels?.gender || '').toLowerCase();
+          const gender: 'female' | 'male' = rawGender === 'male' ? 'male' : 'female';
+          voices.push({
+            voiceId: String(rv.voice_id),
+            name: String(rv.name || 'ElevenLabs Voice'),
+            gender,
+            accent: String(rv?.labels?.accent || 'Multilingual'),
+            languages: ['Hindi', 'Hinglish', 'English'],
+            category: String(rv?.category || 'ElevenLabs Library'),
+            description: String(rv?.labels?.description || rv?.description || 'Live ElevenLabs voice'),
+          });
+        }
+      }
+    } catch (err) {
+      console.warn('ElevenLabs voice list fetch fallback:', err);
     }
-
-    const data = await resp.json();
-    const previews = (data.previews || []).map((p: any, idx: number) => ({
-      generatedVoiceId: p.generated_voice_id || `vd_${idx}`,
-      audioDataUrl: `data:${p.media_type || 'audio/mpeg'};base64,${p.audio_base_64}`,
-      durationSecs: p.duration_secs || 4,
-    }));
-
-    recordProviderUsage({
-      userId: user.id,
-      providerId: 'elevenlabs_tts',
-      endpoint: '/api/elevenlabs/voice-design',
-      unitsUsed: previews.length,
-      unitType: 'previews',
-      estimatedCostUSD: 0.08,
-      vizoraCreditsCharged: reservation.cost,
-      status: 'success',
-    });
-
-    return res.json({
-      success: true,
-      previews,
-      creditsUsed: reservation.cost,
-      creditsBalance: user.aiCreditsBalance,
-    });
-  } catch (err: any) {
-    const errMsg = err?.message || 'Voice design failed.';
-    const refundedBal = refundUserCredits(user, reservation.cost, toolName, errMsg);
-    return res.status(502).json({
-      success: false,
-      refunded: true,
-      creditsBalance: refundedBal,
-      error: `${errMsg} (${reservation.cost} credits automatically refunded.)`,
-    });
   }
+
+  return res.json({
+    success: true,
+    elevenLabsConfigured,
+    supabaseConfigured,
+    geminiConfigured,
+    voices,
+    models: Object.values(AUDIO_STUDIO_MODELS),
+  });
 });
 
-app.post('/api/elevenlabs/voice-clone', async (req, res) => {
+app.post('/api/ai-audio-studio/tts', async (req, res) => {
   const {
-    name,
-    description = '',
+    text,
+    voiceId = 'EXAVITQu4vr4xnSDxMaL',
+    voiceName = 'Sarah',
+    voiceGender = 'female',
     language = 'English',
-    audioBase64,
-    consentConfirmed,
-    consentStatement,
-    userId = 'usr_c71289',
+    modelId = 'eleven_multilingual_v2',
+    voiceSettings = {},
+    requestId,
+    userId = 'usr_guest',
     userEmail,
     userName,
-    clientBalance,
   } = req.body || {};
 
-  if (!consentConfirmed || !consentStatement || String(consentStatement).trim().length < 5) {
-    return res.status(400).json({
-      success: false,
-      error: 'Explicit voice-owner consent confirmation and statement are mandatory before cloning any voice.',
-    });
+  const cleanText = String(text || '').trim();
+  if (!cleanText) {
+    return res.status(400).json({ success: false, error: 'Please enter text before generating speech.' });
   }
-  if (!name || !String(name).trim() || !audioBase64) {
+  if (cleanText.length > 5000) {
     return res.status(400).json({
       success: false,
-      error: 'Voice name and sample audio recording are required.',
+      error: `Text length (${cleanText.length}) exceeds the 5,000-character limit.`,
     });
   }
 
-  const toolId = 'elevenlabs_clone';
-  const toolName = 'ElevenLabs Instant Voice Cloning';
-  const user = ensureUserRecord(userId, userEmail, userName);
-  const reservation = reserveUserCredits(user, toolId, toolName, clientBalance);
+  const safeVoiceId = String(voiceId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{8,64}$/.test(safeVoiceId)) {
+    return res.status(400).json({ success: false, error: 'Invalid ElevenLabs voice ID.' });
+  }
+
+  const normalizedLanguage: 'Hindi' | 'English' | 'Hinglish' =
+    language === 'Hindi' || language === 'Hinglish' ? language : 'English';
+  const normalizedGender: 'female' | 'male' = voiceGender === 'male' ? 'male' : 'female';
+  const modelSpec = AUDIO_STUDIO_MODELS[String(modelId)] || AUDIO_STUDIO_MODELS.eleven_multilingual_v2;
+  const toolId = 'ai_voice_gen';
+  const toolName = 'Vizora AI Audio Studio (TTS)';
+
+  const actor = await resolveExecutionActor(req, { userId, userEmail, userName });
+  const idemKey = requestId ? `${actor.userId}:${requestId}` : '';
+  if (idemKey) {
+    const cached = processedIdempotencyResults.get(idemKey);
+    if (cached) return res.status(cached.statusCode).json(cached.payload);
+  }
+
+  const reservation = await reserveActorCredits(actor, toolId, toolName, requestId);
   if (!reservation.ok) {
     return res.status(reservation.status).json({
       success: false,
       error: reservation.error,
-      creditsBalance: user.aiCreditsBalance,
+      creditsBalance: reservation.balanceAfter,
     });
   }
 
-  const apiKey = getElevenLabsApiKey();
-  if (!apiKey) {
-    const refundedBal = refundUserCredits(user, reservation.cost, toolName, 'ELEVENLABS_API_KEY missing');
-    updateProviderStatus('elevenlabs_clone', 'configuration_required', 'ELEVENLABS_API_KEY missing.');
+  const elevenKey = (process.env.ELEVENLABS_API_KEY || '').trim();
+  if (!elevenKey || elevenKey.length <= 10) {
+    const refundedBal = await refundActorCredits(
+      actor,
+      reservation.cost,
+      toolName,
+      'ELEVENLABS_API_KEY is not configured',
+      requestId
+    );
+    const historyItem = recordGenerationHistory({
+      userId: actor.userId,
+      projectName: `AI Audio (${voiceName}): ${cleanText.slice(0, 32)}`,
+      projectType: 'audio',
+      toolId,
+      toolName,
+      prompt: cleanText,
+      status: 'refunded',
+      errorMessage: 'ELEVENLABS_API_KEY is missing in server environment secrets.',
+      usedCredits: 0,
+    });
     return res.status(503).json({
       success: false,
       status: 'configuration_required',
-      refunded: true,
+      refunded: reservation.cost > 0,
       creditsBalance: refundedBal,
-      error: 'ELEVENLABS_API_KEY is not configured in Secrets. Credits refunded.',
+      historyItem,
+      error:
+        'ElevenLabs Text-to-Speech API key (ELEVENLABS_API_KEY) is not configured in Settings > Secrets or Supabase Edge Function Secrets. Your credits were automatically refunded.',
     });
+  }
+
+  const vsPayload: Record<string, number | boolean> = {};
+  if (modelSpec.supportsStability && voiceSettings.stability !== undefined) {
+    vsPayload.stability = Math.min(1, Math.max(0, Number(voiceSettings.stability)));
+  }
+  if (modelSpec.supportsSimilarityBoost && voiceSettings.similarityBoost !== undefined) {
+    vsPayload.similarity_boost = Math.min(1, Math.max(0, Number(voiceSettings.similarityBoost)));
+  }
+  if (modelSpec.supportsStyle && voiceSettings.style !== undefined) {
+    vsPayload.style = Math.min(1, Math.max(0, Number(voiceSettings.style)));
+  }
+  if (modelSpec.supportsSpeakerBoost && voiceSettings.useSpeakerBoost !== undefined) {
+    vsPayload.use_speaker_boost = Boolean(voiceSettings.useSpeakerBoost);
+  }
+  if (modelSpec.supportsSpeed && voiceSettings.speed !== undefined) {
+    vsPayload.speed = Math.min(1.2, Math.max(0.7, Number(voiceSettings.speed)));
   }
 
   try {
-    const { buffer, mimeType } = parseAudioBase64(audioBase64);
-    const form = new FormData();
-    form.append('name', String(name).trim());
-    form.append('description', String(description || `${language} custom voice`).trim());
-    form.append('labels', JSON.stringify({ language, platform: 'VizoraStudio' }));
-    form.append('files', new Blob([new Uint8Array(buffer)], { type: mimeType }), 'voice_sample.mp3');
-
-    const resp = await fetch(`${ELEVENLABS_BASE}/voices/add`, {
-      method: 'POST',
-      headers: { 'xi-api-key': apiKey },
-      body: form,
-    });
-
-    if (!resp.ok) {
-      const errTxt = await resp.text();
-      throw new Error(`ElevenLabs Voice Clone (${resp.status}): ${errTxt}`);
-    }
-
-    const data = await resp.json();
-    const record = {
-      voiceId: data.voice_id,
-      userId: user.id,
-      name: String(name).trim(),
-      description: String(description || '').trim(),
-      language,
-      consentConfirmed: true,
-      consentStatement: String(consentStatement).trim(),
-      createdAt: new Date().toISOString(),
-    };
-    serverState.voiceClones.unshift(record);
-    persistServerState();
-
-    updateProviderStatus('elevenlabs_clone', 'connected');
-    recordProviderUsage({
-      userId: user.id,
-      providerId: 'elevenlabs_clone',
-      endpoint: '/api/elevenlabs/voice-clone',
-      unitsUsed: 1,
-      unitType: 'voice_slot',
-      estimatedCostUSD: 0.25,
-      vizoraCreditsCharged: reservation.cost,
-      status: 'success',
-    });
-
-    return res.json({
-      success: true,
-      voiceId: data.voice_id,
-      record,
-      creditsUsed: reservation.cost,
-      creditsBalance: user.aiCreditsBalance,
-    });
-  } catch (err: any) {
-    const errMsg = err?.message || 'Voice cloning failed.';
-    const refundedBal = refundUserCredits(user, reservation.cost, toolName, errMsg);
-    updateProviderStatus('elevenlabs_clone', 'api_error', errMsg);
-    return res.status(502).json({
-      success: false,
-      refunded: true,
-      creditsBalance: refundedBal,
-      error: `${errMsg} (${reservation.cost} credits automatically refunded.)`,
-    });
-  }
-});
-
-app.delete('/api/elevenlabs/voices/:voiceId', async (req, res) => {
-  const { voiceId } = req.params;
-  const userId = String(req.query.userId || req.body?.userId || 'usr_c71289');
-  const authHeader = req.headers.authorization || '';
-  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-  const isAdmin = Boolean(token && adminSessions.get(token) && adminSessions.get(token)!.expiresAt > Date.now());
-
-  const owned = serverState.voiceClones.find((v) => v.voiceId === voiceId && v.userId === userId);
-  if (!owned && !isAdmin) {
-    return res.status(403).json({
-      success: false,
-      error: 'You can only delete voices cloned under your own Vizora account.',
-    });
-  }
-
-  const apiKey = getElevenLabsApiKey();
-  if (!apiKey) {
-    return res.status(503).json({ success: false, error: 'ELEVENLABS_API_KEY is not configured.' });
-  }
-
-  try {
-    const resp = await fetch(`${ELEVENLABS_BASE}/voices/${encodeURIComponent(voiceId)}`, {
-      method: 'DELETE',
-      headers: { 'xi-api-key': apiKey },
-    });
-    if (!resp.ok && resp.status !== 404) {
-      const errTxt = await resp.text();
-      return res.status(resp.status).json({ success: false, error: `Delete failed: ${errTxt}` });
-    }
-    serverState.voiceClones = serverState.voiceClones.filter((v) => v.voiceId !== voiceId);
-    persistServerState();
-    return res.json({ success: true });
-  } catch (err: any) {
-    return res.status(502).json({ success: false, error: err?.message || 'Failed to delete cloned voice.' });
-  }
-});
-
-app.post('/api/elevenlabs/speech-to-speech', async (req, res) => {
-  const {
-    voiceId,
-    audioBase64,
-    userId = 'usr_c71289',
-    userEmail,
-    userName,
-    clientBalance,
-  } = req.body || {};
-
-  if (!voiceId || !audioBase64) {
-    return res.status(400).json({ success: false, error: 'Target voiceId and source audioBase64 are required.' });
-  }
-
-  const toolId = 'elevenlabs_tts';
-  const toolName = 'ElevenLabs Speech-to-Speech';
-  const user = ensureUserRecord(userId, userEmail, userName);
-  const reservation = reserveUserCredits(user, toolId, toolName, clientBalance);
-  if (!reservation.ok) {
-    return res.status(reservation.status).json({
-      success: false,
-      error: reservation.error,
-      creditsBalance: user.aiCreditsBalance,
-    });
-  }
-
-  const apiKey = getElevenLabsApiKey();
-  if (!apiKey) {
-    const refundedBal = refundUserCredits(user, reservation.cost, toolName, 'ELEVENLABS_API_KEY missing');
-    return res.status(503).json({
-      success: false,
-      refunded: true,
-      creditsBalance: refundedBal,
-      error: 'ELEVENLABS_API_KEY is not configured in Secrets. Credits refunded.',
-    });
-  }
-
-  try {
-    const { buffer, mimeType } = parseAudioBase64(audioBase64);
-    const form = new FormData();
-    form.append('audio', new Blob([new Uint8Array(buffer)], { type: mimeType }), 'source_voice.mp3');
-    form.append('model_id', 'eleven_multilingual_sts_v2');
-
-    const resp = await fetch(
-      `${ELEVENLABS_BASE}/speech-to-speech/${encodeURIComponent(String(voiceId).trim())}`,
+    const elevenResp = await fetch(
+      `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(safeVoiceId)}?output_format=mp3_44100_128`,
       {
         method: 'POST',
-        headers: { 'xi-api-key': apiKey, Accept: 'audio/mpeg' },
-        body: form,
+        headers: {
+          'xi-api-key': elevenKey,
+          'Content-Type': 'application/json',
+          Accept: 'audio/mpeg',
+        },
+        body: JSON.stringify({
+          text: cleanText,
+          model_id: modelSpec.id,
+          voice_settings: vsPayload,
+        }),
       }
     );
 
-    if (!resp.ok) {
-      const errTxt = await resp.text();
-      throw new Error(`ElevenLabs STS (${resp.status}): ${errTxt}`);
+    if (!elevenResp.ok) {
+      let detail = '';
+      try {
+        const errJson: any = await elevenResp.json();
+        detail = errJson?.detail?.message || errJson?.detail || errJson?.message || JSON.stringify(errJson);
+      } catch {
+        detail = await elevenResp.text().catch(() => '');
+      }
+      const friendlyMsg =
+        elevenResp.status === 401
+          ? 'ElevenLabs API key rejected (401 Unauthorized).'
+          : elevenResp.status === 429
+            ? `ElevenLabs rate limit or character quota reached: ${detail || '429 Too Many Requests'}`
+            : `ElevenLabs synthesis error (${elevenResp.status}): ${detail || 'Upstream error'}`;
+
+      const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, friendlyMsg, requestId);
+      const historyItem = recordGenerationHistory({
+        userId: actor.userId,
+        projectName: `AI Audio (${voiceName}): ${cleanText.slice(0, 32)}`,
+        projectType: 'audio',
+        toolId,
+        toolName,
+        prompt: cleanText,
+        status: 'refunded',
+        errorMessage: friendlyMsg,
+        usedCredits: 0,
+      });
+
+      return res.status(elevenResp.status === 429 ? 429 : 502).json({
+        success: false,
+        status: elevenResp.status === 429 ? 'rate_limited' : 'api_error',
+        refunded: reservation.cost > 0,
+        creditsBalance: refundedBal,
+        historyItem,
+        error: `${friendlyMsg}${reservation.cost > 0 ? ` (${reservation.cost} credits refunded.)` : ''}`,
+      });
     }
 
-    const outBuf = Buffer.from(await resp.arrayBuffer());
-    const audioDataUrl = `data:audio/mpeg;base64,${outBuf.toString('base64')}`;
+    const arrayBuf = await elevenResp.arrayBuffer();
+    const mp3Buffer = Buffer.from(arrayBuf);
+    if (mp3Buffer.byteLength < 100) {
+      throw new Error('ElevenLabs returned empty MP3 audio data.');
+    }
 
-    recordProviderUsage({
-      userId: user.id,
-      providerId: 'elevenlabs_tts',
-      endpoint: '/api/elevenlabs/speech-to-speech',
-      unitsUsed: 1,
-      unitType: 'conversion',
-      estimatedCostUSD: 0.12,
-      vizoraCreditsCharged: reservation.cost,
-      status: 'success',
-    });
+    const audioDataUrl = `data:audio/mpeg;base64,${mp3Buffer.toString('base64')}`;
+
+    // Upload MP3 & insert history record in Supabase when configured for authenticated UUID users
+    let storageUrl: string | undefined;
+    let storagePath: string | undefined;
+    let historyRecord: any;
+
+    const supa = getSupabaseAdmin();
+    if (supa && UUID_REGEX.test(actor.userId)) {
+      const candidatePath = `${actor.userId}/${Date.now()}_${safeVoiceId}.mp3`;
+      const { error: uploadErr } = await supa.storage.from('vizora-audio').upload(candidatePath, mp3Buffer, {
+        contentType: 'audio/mpeg',
+        upsert: true,
+      });
+      if (!uploadErr) {
+        storagePath = candidatePath;
+        const { data: pubData } = supa.storage.from('vizora-audio').getPublicUrl(candidatePath);
+        storageUrl = pubData?.publicUrl || undefined;
+      }
+      const { data: row } = await supa
+        .from('ai_audio_history')
+        .insert({
+          user_id: actor.userId,
+          original_text: cleanText,
+          voice_id: safeVoiceId,
+          voice_name: String(voiceName),
+          voice_gender: normalizedGender,
+          language: normalizedLanguage,
+          model_id: modelSpec.id,
+          voice_settings: vsPayload,
+          audio_url: storageUrl || audioDataUrl,
+          storage_path: storagePath || null,
+          bucket_name: 'vizora-audio',
+          credits_used: reservation.cost,
+        })
+        .select('*')
+        .maybeSingle();
+      historyRecord = row || undefined;
+    }
 
     const historyItem = recordGenerationHistory({
-      userId: user.id,
-      projectName: 'Voice Changer (Speech-to-Speech)',
+      userId: actor.userId,
+      projectName: `AI Audio (${voiceName} · ${normalizedLanguage}): ${cleanText.slice(0, 28)}`,
       projectType: 'audio',
       toolId,
       toolName,
-      prompt: `Transformed audio to voice ${voiceId}`,
-      previewUrl: audioDataUrl,
-      outputText: 'Voice style transferred cleanly via ElevenLabs STS.',
+      prompt: cleanText,
+      previewUrl: storageUrl || audioDataUrl,
+      outputText: `${normalizedLanguage} · ${voiceName} (${normalizedGender}) · ${modelSpec.name}`,
       status: 'completed',
       usedCredits: reservation.cost,
     });
 
-    return res.json({
+    const payload = {
       success: true,
+      provider: 'elevenlabs',
       audioDataUrl,
+      storageUrl,
+      storagePath,
+      voiceId: safeVoiceId,
+      voiceName: String(voiceName),
+      voiceGender: normalizedGender,
+      language: normalizedLanguage,
+      modelId: modelSpec.id,
+      voiceSettings: vsPayload,
+      bypassedCredits: reservation.bypassed,
       creditsUsed: reservation.cost,
-      creditsBalance: user.aiCreditsBalance,
+      creditsBalance: actor.serverUser.aiCreditsBalance,
+      historyRecord,
       historyItem,
-    });
+    };
+    if (idemKey) processedIdempotencyResults.set(idemKey, { timestamp: Date.now(), statusCode: 200, payload });
+    return res.json(payload);
   } catch (err: any) {
-    const errMsg = err?.message || 'Speech-to-speech conversion failed.';
-    const refundedBal = refundUserCredits(user, reservation.cost, toolName, errMsg);
+    console.error('ElevenLabs TTS error:', err);
+    const errMsg = err?.message || 'Speech synthesis failed.';
+    const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, errMsg, requestId);
+    const historyItem = recordGenerationHistory({
+      userId: actor.userId,
+      projectName: `AI Audio (${voiceName}): ${cleanText.slice(0, 32)}`,
+      projectType: 'audio',
+      toolId,
+      toolName,
+      prompt: cleanText,
+      status: 'refunded',
+      errorMessage: errMsg,
+      usedCredits: 0,
+    });
     return res.status(502).json({
       success: false,
-      refunded: true,
+      status: 'api_error',
+      refunded: reservation.cost > 0,
       creditsBalance: refundedBal,
-      error: `${errMsg} (${reservation.cost} credits automatically refunded.)`,
+      historyItem,
+      error: `${errMsg}${reservation.cost > 0 ? ` (${reservation.cost} credits automatically refunded.)` : ''}`,
     });
   }
 });
 
-app.post('/api/elevenlabs/speech-to-text', async (req, res) => {
+app.post('/api/ai-audio-studio/script', async (req, res) => {
   const {
-    audioBase64,
-    userId = 'usr_c71289',
+    businessName,
+    productOrService,
+    targetAudience,
+    language = 'Hinglish',
+    duration = '30s',
+    adStyle = 'AIDA',
+    requestId,
+    userId = 'usr_guest',
     userEmail,
     userName,
-    clientBalance,
   } = req.body || {};
 
-  if (!audioBase64) {
-    return res.status(400).json({ success: false, error: 'Audio recording is required for transcription.' });
+  const cleanBiz = String(businessName || '').trim();
+  const cleanProduct = String(productOrService || '').trim();
+  const cleanAudience = String(targetAudience || '').trim();
+
+  if (!cleanBiz || !cleanProduct || !cleanAudience) {
+    return res.status(400).json({
+      success: false,
+      error: 'Business Name, Product or Service, and Target Audience are required.',
+    });
   }
 
-  const toolId = 'ai_transcribe';
-  const toolName = 'ElevenLabs Speech-to-Text (Scribe)';
-  const user = ensureUserRecord(userId, userEmail, userName);
-  const reservation = reserveUserCredits(user, toolId, toolName, clientBalance);
+  const normalizedLanguage: 'Hindi' | 'English' | 'Hinglish' =
+    language === 'Hindi' || language === 'English' ? language : 'Hinglish';
+  const normalizedDuration = ['15s', '30s', '45s', '60s'].includes(String(duration))
+    ? String(duration)
+    : '30s';
+  const normalizedStyle = ['AIDA', 'PAS', 'BAB', 'Storytelling'].includes(String(adStyle))
+    ? String(adStyle)
+    : 'AIDA';
+
+  const toolId = 'ai_ad_copy';
+  const toolName = 'AI Ad Script Writer';
+
+  const actor = await resolveExecutionActor(req, { userId, userEmail, userName });
+  const idemKey = requestId ? `${actor.userId}:${requestId}` : '';
+  if (idemKey) {
+    const cached = processedIdempotencyResults.get(idemKey);
+    if (cached) return res.status(cached.statusCode).json(cached.payload);
+  }
+
+  const reservation = await reserveActorCredits(actor, toolId, toolName, requestId);
   if (!reservation.ok) {
     return res.status(reservation.status).json({
       success: false,
       error: reservation.error,
-      creditsBalance: user.aiCreditsBalance,
+      creditsBalance: reservation.balanceAfter,
     });
   }
 
-  const apiKey = getElevenLabsApiKey();
-  if (!apiKey) {
-    const refundedBal = refundUserCredits(user, reservation.cost, toolName, 'ELEVENLABS_API_KEY missing');
+  const ai = getAiClient();
+  if (!ai) {
+    const refundedBal = await refundActorCredits(
+      actor,
+      reservation.cost,
+      toolName,
+      'GEMINI_API_KEY is missing',
+      requestId
+    );
     return res.status(503).json({
       success: false,
-      refunded: true,
+      status: 'configuration_required',
+      refunded: reservation.cost > 0,
       creditsBalance: refundedBal,
-      error: 'ELEVENLABS_API_KEY is not configured in Secrets. Credits refunded.',
+      error: 'Gemini API key is not configured on the server. Credits automatically refunded.',
     });
   }
 
+  const durationWordTargets: Record<string, string> = {
+    '15s': '35-45 spoken words',
+    '30s': '70-85 spoken words',
+    '45s': '105-125 spoken words',
+    '60s': '140-165 spoken words',
+  };
+
   try {
-    const { buffer, mimeType } = parseAudioBase64(audioBase64);
-    const form = new FormData();
-    form.append('file', new Blob([new Uint8Array(buffer)], { type: mimeType }), 'audio.mp3');
-    form.append('model_id', 'scribe_v1');
+    const response = await withRetry(() =>
+      ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: `Generate an advertisement voiceover script for:
+- Business Name: ${cleanBiz}
+- Product / Service: ${cleanProduct}
+- Target Audience: ${cleanAudience}
+- Language: ${normalizedLanguage} (${
+          normalizedLanguage === 'Hindi'
+            ? 'Natural Devanagari Hindi with conversational phrasing'
+            : normalizedLanguage === 'Hinglish'
+              ? 'Natural Indian Hinglish mixing crisp English hooks with relatable Hindi sentences in Roman script'
+              : 'Crisp persuasive global English'
+        })
+- Video Duration: ${normalizedDuration} (${durationWordTargets[normalizedDuration]})
+- Ad Framework Style: ${normalizedStyle}`,
+        config: {
+          systemInstruction:
+            'You are a senior commercial ad copywriter for Indian & global D2C brands. Write spoken voiceover scripts formatted specifically for Text-to-Speech synthesis: no stage directions, no square-bracket SFX notes, no speaker prefixes—just smooth, natural spoken sentences with clean punctuation pauses.',
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              spokenScript: {
+                type: Type.STRING,
+                description:
+                  'Pure spoken advertisement voiceover script ready for direct Text-to-Speech synthesis, with natural commas and periods.',
+              },
+              hookLine: {
+                type: Type.STRING,
+                description: 'Short 1-line opening attention hook summary.',
+              },
+              ctaLine: {
+                type: Type.STRING,
+                description: 'Closing call-to-action summary.',
+              },
+            },
+            required: ['spokenScript', 'hookLine', 'ctaLine'],
+          },
+        },
+      })
+    );
 
-    const resp = await fetch(`${ELEVENLABS_BASE}/speech-to-text`, {
-      method: 'POST',
-      headers: { 'xi-api-key': apiKey },
-      body: form,
-    });
-
-    if (!resp.ok) {
-      const errTxt = await resp.text();
-      throw new Error(`ElevenLabs STT (${resp.status}): ${errTxt}`);
+    const rawText = (response.text || '').trim();
+    const parsed = JSON.parse(rawText);
+    const spokenScript = String(parsed?.spokenScript || '').trim();
+    if (!spokenScript) {
+      throw new Error('AI Script Writer returned empty script text.');
     }
 
-    const data = await resp.json();
+    updateProviderStatus('gemini_text', 'connected');
     recordProviderUsage({
-      userId: user.id,
-      providerId: 'elevenlabs_tts',
-      endpoint: '/api/elevenlabs/speech-to-text',
-      unitsUsed: String(data.text || '').length,
+      userId: actor.userId,
+      providerId: 'gemini_text',
+      endpoint: '/api/ai-audio-studio/script',
+      unitsUsed: spokenScript.length,
       unitType: 'chars',
-      estimatedCostUSD: 0.04,
+      estimatedCostUSD: Number(((spokenScript.length / 1000) * 0.0005).toFixed(4)),
       vizoraCreditsCharged: reservation.cost,
       status: 'success',
     });
 
     const historyItem = recordGenerationHistory({
-      userId: user.id,
-      projectName: 'ElevenLabs Scribe Transcript',
+      userId: actor.userId,
+      projectName: `Ad Script (${normalizedStyle}): ${cleanBiz}`,
       projectType: 'content',
       toolId,
       toolName,
-      prompt: 'Audio Transcription',
-      outputText: data.text || '',
+      prompt: `${cleanBiz} · ${cleanProduct} (${normalizedDuration}, ${normalizedLanguage})`,
+      outputText: spokenScript,
       status: 'completed',
       usedCredits: reservation.cost,
     });
 
-    return res.json({
+    const payload = {
       success: true,
-      text: data.text || '',
-      languageCode: data.language_code,
-      words: data.words || [],
+      script: spokenScript,
+      hookLine: String(parsed?.hookLine || ''),
+      ctaLine: String(parsed?.ctaLine || ''),
+      language: normalizedLanguage,
+      duration: normalizedDuration,
+      adStyle: normalizedStyle,
+      bypassedCredits: reservation.bypassed,
       creditsUsed: reservation.cost,
-      creditsBalance: user.aiCreditsBalance,
+      creditsBalance: actor.serverUser.aiCreditsBalance,
       historyItem,
-    });
+    };
+    if (idemKey) processedIdempotencyResults.set(idemKey, { timestamp: Date.now(), statusCode: 200, payload });
+    return res.json(payload);
   } catch (err: any) {
-    const errMsg = err?.message || 'Speech-to-text failed.';
-    const refundedBal = refundUserCredits(user, reservation.cost, toolName, errMsg);
+    console.error('Ad Script Writer error:', err);
+    const errMsg = err?.message || 'Failed to generate ad script.';
+    const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, errMsg, requestId);
     return res.status(502).json({
       success: false,
-      refunded: true,
+      status: 'api_error',
+      refunded: reservation.cost > 0,
       creditsBalance: refundedBal,
-      error: `${errMsg} (${reservation.cost} credits automatically refunded.)`,
+      error: `${errMsg}${reservation.cost > 0 ? ` (${reservation.cost} credits automatically refunded.)` : ''}`,
     });
-  }
-});
-
-app.post('/api/elevenlabs/dubbing', async (req, res) => {
-  const {
-    mediaBase64,
-    targetLang = 'hi',
-    sourceLang = 'auto',
-    name = 'Vizora Dubbed Track',
-    userId = 'usr_c71289',
-    userEmail,
-    userName,
-    clientBalance,
-  } = req.body || {};
-
-  if (!mediaBase64) {
-    return res.status(400).json({ success: false, error: 'Source audio/video file is required for AI dubbing.' });
-  }
-
-  const toolId = 'elevenlabs_dubbing';
-  const toolName = 'ElevenLabs AI Video Dubbing';
-  const user = ensureUserRecord(userId, userEmail, userName);
-  const reservation = reserveUserCredits(user, toolId, toolName, clientBalance);
-  if (!reservation.ok) {
-    return res.status(reservation.status).json({
-      success: false,
-      error: reservation.error,
-      creditsBalance: user.aiCreditsBalance,
-    });
-  }
-
-  const apiKey = getElevenLabsApiKey();
-  if (!apiKey) {
-    const refundedBal = refundUserCredits(user, reservation.cost, toolName, 'ELEVENLABS_API_KEY missing');
-    return res.status(503).json({
-      success: false,
-      refunded: true,
-      creditsBalance: refundedBal,
-      error: 'ELEVENLABS_API_KEY is not configured in Secrets. Credits refunded.',
-    });
-  }
-
-  try {
-    const { buffer, mimeType } = parseAudioBase64(mediaBase64, 'video/mp4');
-    const form = new FormData();
-    form.append('file', new Blob([new Uint8Array(buffer)], { type: mimeType }), 'source_media.mp4');
-    form.append('name', String(name).trim());
-    form.append('target_lang', String(targetLang));
-    if (sourceLang && sourceLang !== 'auto') {
-      form.append('source_lang', String(sourceLang));
-    }
-
-    const resp = await fetch(`${ELEVENLABS_BASE}/dubbing`, {
-      method: 'POST',
-      headers: { 'xi-api-key': apiKey },
-      body: form,
-    });
-
-    if (!resp.ok) {
-      const errTxt = await resp.text();
-      throw new Error(`ElevenLabs Dubbing (${resp.status}): ${errTxt}`);
-    }
-
-    const data = await resp.json();
-    recordProviderUsage({
-      userId: user.id,
-      providerId: 'elevenlabs_tts',
-      endpoint: '/api/elevenlabs/dubbing',
-      unitsUsed: 1,
-      unitType: 'job',
-      estimatedCostUSD: 0.3,
-      vizoraCreditsCharged: reservation.cost,
-      status: 'success',
-    });
-
-    return res.json({
-      success: true,
-      dubbingId: data.dubbing_id,
-      expectedDurationSec: data.expected_duration_sec,
-      creditsUsed: reservation.cost,
-      creditsBalance: user.aiCreditsBalance,
-    });
-  } catch (err: any) {
-    const errMsg = err?.message || 'Dubbing job creation failed.';
-    const refundedBal = refundUserCredits(user, reservation.cost, toolName, errMsg);
-    return res.status(502).json({
-      success: false,
-      refunded: true,
-      creditsBalance: refundedBal,
-      error: `${errMsg} (${reservation.cost} credits automatically refunded.)`,
-    });
-  }
-});
-
-app.get('/api/elevenlabs/dubbing/:dubbingId', async (req, res) => {
-  const { dubbingId } = req.params;
-  const targetLang = String(req.query.targetLang || 'hi');
-  const apiKey = getElevenLabsApiKey();
-  if (!apiKey) {
-    return res.status(503).json({ success: false, error: 'ELEVENLABS_API_KEY is not configured.' });
-  }
-
-  try {
-    const statusResp = await fetch(`${ELEVENLABS_BASE}/dubbing/${encodeURIComponent(dubbingId)}`, {
-      headers: { 'xi-api-key': apiKey },
-    });
-    if (!statusResp.ok) {
-      const errTxt = await statusResp.text();
-      return res.status(statusResp.status).json({ success: false, error: errTxt });
-    }
-    const statusData = await statusResp.json();
-    let audioDataUrl: string | undefined;
-
-    if (statusData.status === 'dubbed') {
-      const audioResp = await fetch(
-        `${ELEVENLABS_BASE}/dubbing/${encodeURIComponent(dubbingId)}/audio/${encodeURIComponent(targetLang)}`,
-        { headers: { 'xi-api-key': apiKey } }
-      );
-      if (audioResp.ok) {
-        const buf = Buffer.from(await audioResp.arrayBuffer());
-        audioDataUrl = `data:audio/mpeg;base64,${buf.toString('base64')}`;
-      }
-    }
-
-    return res.json({
-      success: true,
-      status: statusData.status,
-      error: statusData.error,
-      audioDataUrl,
-    });
-  } catch (err: any) {
-    return res.status(502).json({ success: false, error: err?.message || 'Failed to poll dubbing job.' });
   }
 });
 
@@ -3075,6 +3478,9 @@ app.post('/api/payment/verify', async (req, res) => {
     paymentMethod = 'razorpay',
     orderId,
     transactionRef,
+    razorpayOrderId,
+    razorpayPaymentId,
+    razorpaySignature,
     amount,
     planId,
     userId,
@@ -3087,16 +3493,20 @@ app.post('/api/payment/verify', async (req, res) => {
     return res.status(400).json({ success: false, error: 'Missing payment verification details.' });
   }
 
-  const catalogEntry = SERVER_PLAN_CATALOG[String(planId)];
+  const catalogEntry = getPlanCatalogEntry(String(planId));
+  if (!catalogEntry) {
+    return res.status(400).json({ success: false, error: `Unknown subscription plan or credit pack: ${planId}.` });
+  }
+
   const requestedAmount = Number(amount);
-  if (catalogEntry && Number.isFinite(requestedAmount) && requestedAmount !== catalogEntry.priceINR) {
+  if (Number.isFinite(requestedAmount) && requestedAmount !== catalogEntry.priceINR) {
     return res.status(400).json({
       success: false,
       error: `Payment amount mismatch for ${catalogEntry.name}. Expected ₹${catalogEntry.priceINR}.`,
     });
   }
 
-  const cleanRef = String(transactionRef || '').trim();
+  const cleanRef = String(razorpayPaymentId || transactionRef || '').trim();
   if (paymentMethod === 'upi') {
     if (!cleanRef || cleanRef.length < 10 || !/^[a-zA-Z0-9_-]{10,40}$/.test(cleanRef)) {
       return res.status(400).json({
@@ -3106,18 +3516,58 @@ app.post('/api/payment/verify', async (req, res) => {
     }
   }
 
-  const verifiedAuthUser = await verifyCustomerJwtIfPresent(req);
-  const resolvedUserId = verifiedAuthUser?.id || String(userId || 'usr_c71289').trim();
-  const resolvedEmail = String(verifiedAuthUser?.email || userEmail || 'customer@vizoracreative.com').trim();
+  // Optional strict Razorpay HMAC-SHA256 verification when live RAZORPAY_KEY_SECRET is set
+  const rzpSecret = (process.env.RAZORPAY_KEY_SECRET || '').trim();
+  if (paymentMethod === 'razorpay' && rzpSecret && !serverState.adminSettings.testMode) {
+    if (!razorpayOrderId || !razorpayPaymentId || !razorpaySignature) {
+      return res.status(400).json({
+        success: false,
+        error: 'Missing Razorpay signature fields for live gateway verification.',
+      });
+    }
+    const expectedSig = crypto
+      .createHmac('sha256', rzpSecret)
+      .update(`${razorpayOrderId}|${razorpayPaymentId}`)
+      .digest('hex');
+    if (!safeCompareStrings(expectedSig, String(razorpaySignature))) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid Razorpay HMAC payment signature.',
+      });
+    }
+  }
+
+  // Duplicate payment / replay protection in server state
+  const dupLocal = serverState.payments.find(
+    (p) => p.orderId === String(orderId) || (cleanRef && p.transactionRef === cleanRef && p.status === 'verified')
+  );
+  if (dupLocal) {
+    return res.status(409).json({
+      success: false,
+      error: `Duplicate payment detected (Order ${dupLocal.orderId}). Credits were already allocated.`,
+    });
+  }
+
+  const actor = await resolveExecutionActor(req, { userId, userEmail, userName });
+  if (actor.isGuest) {
+    return res.status(401).json({
+      success: false,
+      error: 'Please sign in before completing payment verification.',
+    });
+  }
+
+  const resolvedUserId = actor.userId;
+  const resolvedEmail = String(actor.email || userEmail || 'customer@vizoracreative.com').trim();
   const resolvedName = String(userName || resolvedEmail.split('@')[0] || 'Creator').trim();
 
   const receiptId = `VIZ-REC-${Date.now().toString().slice(-6)}`;
   const verifiedAt = new Date().toISOString();
   const txRef = cleanRef || `TXN_${Date.now()}`;
-  const finalAmount = catalogEntry ? catalogEntry.priceINR : Math.max(0, requestedAmount || 0);
-  const finalPlanName = catalogEntry?.name || String(planName || planId);
-  const creditsDelta = catalogEntry?.credits || 0;
-  const durationMonths = catalogEntry?.durationMonths || 1;
+  const finalAmount = catalogEntry.priceINR;
+  const finalPlanName = catalogEntry.name || String(planName || planId);
+  const creditsDelta = catalogEntry.credits || 0;
+  const durationMonths = catalogEntry.durationMonths || 1;
+  const expiresAt = new Date(Date.now() + durationMonths * 30 * 24 * 60 * 60 * 1000).toISOString();
 
   let paymentRecord: any = {
     id: `pay_${Date.now()}`,
@@ -3152,12 +3602,24 @@ app.post('/api/payment/verify', async (req, res) => {
     updatedAt: verifiedAt,
   };
 
+  let nextBalance = actor.serverUser.aiCreditsBalance + creditsDelta;
   const supa = getSupabaseAdmin();
   if (supa && UUID_REGEX.test(resolvedUserId)) {
     try {
-      const expiresAt = new Date(
-        Date.now() + durationMonths * 30 * 24 * 60 * 60 * 1000
-      ).toISOString();
+      // Check Supabase for duplicate order/transaction reference before inserting
+      const { data: existingSupaPay } = await supa
+        .from('payments')
+        .select('id')
+        .or(`order_id.eq.${String(orderId)},transaction_ref.eq.${txRef}`)
+        .limit(1)
+        .maybeSingle();
+
+      if (existingSupaPay) {
+        return res.status(409).json({
+          success: false,
+          error: 'Duplicate transaction reference or order ID detected.',
+        });
+      }
 
       const [{ data: ordRow, error: ordErr }, { data: payRow, error: payErr }] = await Promise.all([
         supa
@@ -3219,7 +3681,7 @@ app.post('/api/payment/verify', async (req, res) => {
           .select('balance, total_earned')
           .eq('user_id', resolvedUserId)
           .maybeSingle();
-        const nextBalance = Number(wallet?.balance || 0) + creditsDelta;
+        nextBalance = Number(wallet?.balance || 0) + creditsDelta;
         await supa
           .from('credit_wallets')
           .upsert({
@@ -3243,6 +3705,13 @@ app.post('/api/payment/verify', async (req, res) => {
     }
   }
 
+  actor.serverUser.aiCreditsBalance = nextBalance;
+  if (!String(planId).startsWith('credits_')) {
+    actor.serverUser.subscriptionPlanId = planId as ServerUser['subscriptionPlanId'];
+    actor.serverUser.subscriptionStatus = 'active';
+    actor.serverUser.subscriptionExpiry = expiresAt;
+  }
+
   serverState.payments.unshift(paymentRecord);
   serverState.orders.unshift(orderRecord);
   persistServerState();
@@ -3253,6 +3722,8 @@ app.post('/api/payment/verify', async (req, res) => {
     receiptId,
     transactionRef: txRef,
     verifiedAt,
+    creditsAdded: creditsDelta,
+    newBalance: nextBalance,
     payment: paymentRecord,
     order: orderRecord,
     message: 'Payment successfully verified by Vizora Merchant Gateway.',
@@ -3786,7 +4257,7 @@ app.get('/api/admin/overview', requireAdmin, requireRole('admin', 'super_admin')
           subscriptionPlanId: sub?.plan_id || 'free',
           subscriptionStatus: sub?.status || 'active',
           subscriptionExpiry: sub?.expires_at || p.created_at,
-          aiCreditsBalance: walletMap.get(p.id) ?? 15,
+          aiCreditsBalance: walletMap.get(p.id) ?? 20,
           storageUsedMB: Number(p.storage_used_mb || 0),
           phone: p.phone || undefined,
           status: p.status || 'active',
@@ -3923,10 +4394,10 @@ app.get('/api/admin/overview', requireAdmin, requireRole('admin', 'super_admin')
           createdAt: row.created_at,
         })),
         providerUsageLogs: serverState.providerUsageLogs,
-        voiceClones: serverState.voiceClones,
         errorLogs: serverState.providerUsageLogs.filter((l) => l.status !== 'success'),
         aiTools: serverState.aiTools,
         aiProviders: serverState.aiProviders,
+        subscriptionPlans: serverState.subscriptionPlans,
         adminSettings: serverState.adminSettings,
       });
     } catch (err) {
@@ -3949,18 +4420,83 @@ app.get('/api/admin/overview', requireAdmin, requireRole('admin', 'super_admin')
     supportTickets: serverState.supportTickets,
     notifications: serverState.notifications,
     providerUsageLogs: serverState.providerUsageLogs,
-    voiceClones: serverState.voiceClones,
     errorLogs: serverState.providerUsageLogs.filter((l) => l.status !== 'success'),
     aiTools: serverState.aiTools,
     aiProviders: serverState.aiProviders,
+    subscriptionPlans: serverState.subscriptionPlans,
     adminSettings: serverState.adminSettings,
   });
 });
 
-app.patch('/api/admin/customers/:id', requireAdmin, requireRole('super_admin', 'admin'), (req, res) => {
+app.patch('/api/admin/customers/:id', requireAdmin, requireRole('super_admin', 'admin'), async (req, res) => {
   const { id } = req.params;
   const { status, creditDelta, creditReason } = req.body || {};
-  const user = serverState.users.find((u) => u.id === id);
+  const supa = getSupabaseAdmin();
+
+  let user = serverState.users.find((u) => u.id === id);
+
+  if (supa && UUID_REGEX.test(id)) {
+    try {
+      const { data: prof } = await supa.from('profiles').select('*').eq('id', id).maybeSingle();
+      if (!prof) {
+        return res.status(404).json({ success: false, error: 'Customer not found in Supabase.' });
+      }
+      if (!user) {
+        user = ensureUserRecord(prof.id, prof.email, prof.name);
+      }
+
+      if (status === 'active' || status === 'suspended') {
+        await supa.from('profiles').update({ status }).eq('id', id);
+        user.status = status;
+      }
+
+      if (typeof creditDelta === 'number' && Number.isFinite(creditDelta) && creditDelta !== 0) {
+        const { data: wallet } = await supa
+          .from('credit_wallets')
+          .select('balance, total_earned')
+          .eq('user_id', id)
+          .maybeSingle();
+
+        const currentBal = Number(wallet?.balance ?? 20);
+        const nextBalance = Math.max(0, currentBal + creditDelta);
+        const addedEarned = creditDelta > 0 ? creditDelta : 0;
+
+        await supa.from('credit_wallets').upsert({
+          user_id: id,
+          balance: nextBalance,
+          total_earned: Number(wallet?.total_earned || 20) + addedEarned,
+          updated_at: new Date().toISOString(),
+        });
+
+        await supa.from('credit_transactions').insert({
+          user_id: id,
+          tool_name: 'Admin Credit Adjustment',
+          amount: creditDelta,
+          type: 'admin_adjustment',
+          balance_after: nextBalance,
+          description: String(creditReason || 'Manual adjustment by administrator'),
+        });
+
+        user.aiCreditsBalance = nextBalance;
+        serverState.creditTransactions.unshift({
+          id: `tx_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          userId: user.id,
+          toolName: 'Admin Credit Adjustment',
+          amount: creditDelta,
+          type: 'admin_adjustment',
+          timestamp: new Date().toISOString(),
+          balanceAfter: nextBalance,
+          description: String(creditReason || 'Manual adjustment by administrator'),
+        });
+      }
+
+      persistServerState();
+      return res.json({ success: true, user });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Supabase customer update failed.' });
+    }
+  }
+
   if (!user) {
     return res.status(404).json({ success: false, error: 'Customer not found.' });
   }
@@ -3987,12 +4523,73 @@ app.patch('/api/admin/customers/:id', requireAdmin, requireRole('super_admin', '
   return res.json({ success: true, user });
 });
 
+app.put('/api/admin/plans/:id', requireAdmin, requireRole('super_admin', 'admin'), async (req, res) => {
+  const { id } = req.params;
+  const idx = serverState.subscriptionPlans.findIndex((p) => p.id === id);
+  if (idx < 0) {
+    return res.status(404).json({ success: false, error: 'Subscription plan not found.' });
+  }
+
+  const body = req.body || {};
+  const current = serverState.subscriptionPlans[idx];
+  const updated: ServerPlanConfig = {
+    ...current,
+    ...(typeof body.name === 'string' && body.name.trim() ? { name: body.name.trim() } : {}),
+    ...(typeof body.priceINR === 'number' && body.priceINR >= 0 ? { priceINR: body.priceINR } : {}),
+    ...(typeof body.durationMonths === 'number' && body.durationMonths >= 1 ? { durationMonths: body.durationMonths } : {}),
+    ...(typeof body.durationLabel === 'string' ? { durationLabel: body.durationLabel.trim() } : {}),
+    ...(typeof body.aiCreditsPerMonth === 'number' && body.aiCreditsPerMonth >= 0
+      ? { aiCreditsPerMonth: body.aiCreditsPerMonth }
+      : {}),
+    ...(typeof body.storageGB === 'number' && body.storageGB >= 0 ? { storageGB: body.storageGB } : {}),
+    ...(body.exportQuality === '720p' || body.exportQuality === '1080p' || body.exportQuality === '4K'
+      ? { exportQuality: body.exportQuality }
+      : {}),
+    ...(typeof body.enabled === 'boolean' ? { enabled: body.enabled } : {}),
+    ...(typeof body.buttonLabel === 'string' ? { buttonLabel: body.buttonLabel.trim() } : {}),
+    ...(Array.isArray(body.features) ? { features: body.features.map(String) } : {}),
+  };
+  updated.monthlyEquivalentINR =
+    updated.priceINR > 0 && updated.durationMonths > 0
+      ? Number((updated.priceINR / updated.durationMonths).toFixed(1))
+      : 0;
+
+  serverState.subscriptionPlans[idx] = updated;
+  persistServerState();
+
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    try {
+      await supa.from('subscription_plans').upsert({
+        id: updated.id,
+        name: updated.name,
+        price_inr: updated.priceINR,
+        duration_months: updated.durationMonths,
+        duration_label: updated.durationLabel,
+        monthly_equivalent_inr: updated.monthlyEquivalentINR,
+        badge: updated.badge || null,
+        ai_credits_per_month: updated.aiCreditsPerMonth,
+        storage_gb: updated.storageGB,
+        export_quality: updated.exportQuality,
+        features: updated.features,
+        enabled: updated.enabled,
+        button_label: updated.buttonLabel,
+        updated_at: new Date().toISOString(),
+      });
+    } catch {
+      // keep non-fatal if 006 migration has not yet been applied
+    }
+  }
+
+  return res.json({ success: true, plan: updated, plans: serverState.subscriptionPlans });
+});
+
 app.put('/api/admin/tools', requireAdmin, requireRole('super_admin', 'admin'), (req, res) => {
   const { tools } = req.body || {};
   if (!Array.isArray(tools)) {
     return res.status(400).json({ success: false, error: 'tools array required.' });
   }
-  serverState.aiTools = tools;
+  serverState.aiTools = tools.filter((t: any) => !String(t?.toolId || '').startsWith('elevenlabs_'));
   persistServerState();
   return res.json({ success: true, tools: serverState.aiTools });
 });
@@ -4004,33 +4601,12 @@ app.get('/api/admin/providers', requireAdmin, requireRole('super_admin', 'admin'
 app.post('/api/admin/providers/test', requireAdmin, requireRole('super_admin', 'admin'), async (req, res) => {
   const { providerId } = req.body || {};
   const ai = getAiClient();
-  const elevenKey = getElevenLabsApiKey();
 
   const targets = providerId
     ? serverState.aiProviders.filter((p) => p.providerId === providerId)
     : serverState.aiProviders;
 
   for (const prov of targets) {
-    if (prov.providerId.startsWith('elevenlabs_')) {
-      if (!elevenKey) {
-        updateProviderStatus(prov.providerId, 'configuration_required', 'ELEVENLABS_API_KEY is missing in Secrets.');
-        continue;
-      }
-      try {
-        const resp = await fetch(`${ELEVENLABS_BASE}/user/subscription`, {
-          headers: { 'xi-api-key': elevenKey },
-        });
-        if (resp.ok) {
-          updateProviderStatus(prov.providerId, 'connected');
-        } else {
-          updateProviderStatus(prov.providerId, 'api_error', `HTTP ${resp.status}`);
-        }
-      } catch (err: any) {
-        updateProviderStatus(prov.providerId, 'api_error', err?.message || 'ElevenLabs connection test failed.');
-      }
-      continue;
-    }
-
     if (prov.providerId.startsWith('gemini_') || prov.providerId === 'lyria_music') {
       if (!ai) {
         updateProviderStatus(prov.providerId, 'configuration_required', 'GEMINI_API_KEY is missing in Secrets.');
@@ -4245,31 +4821,33 @@ app.get('/api/admin/sql-scripts', requireAdmin, requireRole('admin', 'super_admi
       admin003: readSql('003_admin_sql.sql'),
       schema004: readSql('004_orders_enquiries_media.sql'),
       schema005: readSql('005_admin_auth_rbac.sql'),
+      schema006: readSql('006_credits_plans_rbac.sql'),
     },
   });
 });
 
 // ==========================================
-// Vite Middleware / Static Server
+// API Fallback & Error Handlers (Registered synchronously for Vercel Serverless + Express)
+// ==========================================
+app.all('/api/*', (_req, res) => {
+  return res.status(404).json({ success: false, error: 'API endpoint not found.' });
+});
+
+app.use((err: any, req: Request, res: Response, next: NextFunction) => {
+  if (req.path.startsWith('/api/')) {
+    console.error('API Error:', err);
+    return res.status(err?.status || 500).json({
+      success: false,
+      error: err?.message || 'Internal server error.',
+    });
+  }
+  return next(err);
+});
+
+// ==========================================
+// Vite Middleware / Static Server (Skipped inside Vercel Serverless Function)
 // ==========================================
 async function startServer() {
-  // Never allow unmatched /api/* requests to fall through to SPA HTML
-  app.all('/api/*', (_req, res) => {
-    return res.status(404).json({ success: false, error: 'API endpoint not found.' });
-  });
-
-  // Ensure API errors always return JSON instead of HTML error pages
-  app.use((err: any, req: Request, res: Response, next: NextFunction) => {
-    if (req.path.startsWith('/api/')) {
-      console.error('API Error:', err);
-      return res.status(err?.status || 500).json({
-        success: false,
-        error: err?.message || 'Internal server error.',
-      });
-    }
-    return next(err);
-  });
-
   const isDev = process.env.NODE_ENV !== 'production';
 
   if (isDev) {
@@ -4292,6 +4870,10 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-});
+if (!IS_VERCEL) {
+  startServer().catch((err) => {
+    console.error('Failed to start server:', err);
+  });
+}
+
+export default app;

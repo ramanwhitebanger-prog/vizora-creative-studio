@@ -12,7 +12,7 @@ import {
   Volume2,
   Wand2,
 } from 'lucide-react';
-import { useVizoraStore } from '../../lib/store';
+import { generateRequestId, getRequestAuthHeaders, useVizoraStore } from '../../lib/store';
 import { CreativeAssistantStep } from '../../types';
 
 interface AICreativeAssistantProps {
@@ -165,9 +165,10 @@ export const AICreativeAssistant: React.FC<AICreativeAssistantProps> = ({ onNavi
 
     try {
       if (stepId === 'step_copy') {
+        const headers = await getRequestAuthHeaders(true);
         const resp = await fetch('/api/ai/content', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers,
           body: JSON.stringify({
             tool: 'ad_copy',
             toolId: 'ai_ad_copy',
@@ -177,7 +178,7 @@ export const AICreativeAssistant: React.FC<AICreativeAssistantProps> = ({ onNavi
             userId: user.id,
             userEmail: user.email,
             userName: user.name,
-            clientBalance: user.aiCreditsBalance,
+            requestId: generateRequestId(),
           }),
         });
         const data = await resp.json();
@@ -192,9 +193,10 @@ export const AICreativeAssistant: React.FC<AICreativeAssistantProps> = ({ onNavi
       }
 
       if (stepId === 'step_image') {
+        const headers = await getRequestAuthHeaders(true);
         const resp = await fetch('/api/ai/image', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers,
           body: JSON.stringify({
             prompt: plan.imagePrompt,
             aspectRatio: plan.aspectRatio === '9:16' ? '9:16' : '1:1',
@@ -204,7 +206,7 @@ export const AICreativeAssistant: React.FC<AICreativeAssistantProps> = ({ onNavi
             userId: user.id,
             userEmail: user.email,
             userName: user.name,
-            clientBalance: user.aiCreditsBalance,
+            requestId: generateRequestId(),
           }),
         });
         const data = await resp.json();
@@ -254,60 +256,35 @@ export const AICreativeAssistant: React.FC<AICreativeAssistantProps> = ({ onNavi
       }
 
       if (stepId === 'step_voice') {
-        // Check if ElevenLabs is configured + has voices, otherwise use Gemini TTS
-        let voiceUrl = '';
-        const statusRes = await fetch('/api/elevenlabs/voices').catch(() => null);
-        const statusJson = statusRes ? await statusRes.json().catch(() => null) : null;
-        if (statusJson?.configured && Array.isArray(statusJson.voices) && statusJson.voices.length > 0) {
-          const chosen = statusJson.voices[0];
-          const elRes = await fetch('/api/elevenlabs/tts', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              text: plan.voiceoverScript,
-              voiceId: chosen.voice_id,
-              voiceName: chosen.name,
-              userId: user.id,
-              userEmail: user.email,
-              userName: user.name,
-              clientBalance: user.aiCreditsBalance,
-            }),
-          });
-          const elData = await elRes.json();
-          if (typeof elData.creditsBalance === 'number') store.syncCreditsFromServer(elData.creditsBalance);
-          if (elData.historyItem) store.addGenerationHistory(elData.historyItem);
-          if (!elRes.ok || !elData.success) throw new Error(elData.error || 'Voiceover synthesis failed.');
-          voiceUrl = elData.audioDataUrl;
-        } else {
-          const gRes = await fetch('/api/ai/tts', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              text: plan.voiceoverScript,
-              voice: 'Kore',
-              style: 'Warm commercial promo narrator',
-              language,
-              toolId: 'ai_voice_gen',
-              toolName: 'AI Voice Generator (TTS)',
-              userId: user.id,
-              userEmail: user.email,
-              userName: user.name,
-              clientBalance: user.aiCreditsBalance,
-            }),
-          });
-          const gData = await gRes.json();
-          if (typeof gData.creditsBalance === 'number') store.syncCreditsFromServer(gData.creditsBalance);
-          if (gData.historyItem) store.addGenerationHistory(gData.historyItem);
-          if (!gRes.ok || !gData.success) throw new Error(gData.error || 'Voiceover synthesis failed.');
-          voiceUrl = gData.audioDataUrl;
-        }
+        const headers = await getRequestAuthHeaders(true);
+        const gRes = await fetch('/api/ai/tts', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            text: plan.voiceoverScript,
+            voice: 'Kore',
+            style: 'Warm commercial promo narrator',
+            language,
+            toolId: 'ai_voice_gen',
+            toolName: 'AI Voice Generator (TTS)',
+            userId: user.id,
+            userEmail: user.email,
+            userName: user.name,
+            requestId: generateRequestId(),
+          }),
+        });
+        const gData = await gRes.json();
+        if (typeof gData.creditsBalance === 'number') store.syncCreditsFromServer(gData.creditsBalance);
+        if (gData.historyItem) store.addGenerationHistory(gData.historyItem);
+        if (!gRes.ok || !gData.success) throw new Error(gData.error || 'Voiceover synthesis failed.');
+        const voiceUrl = gData.audioDataUrl;
 
         setGeneratedVoiceUrl(voiceUrl);
         store.addMediaItem({
           title: `${plan.campaignTitle} Voiceover`,
           mediaType: 'audio',
           sourceStudio: 'assistant',
-          fileFormat: 'mp3',
+          fileFormat: 'wav',
           url: voiceUrl,
           sizeMB: 0.7,
           tags: ['assistant', 'voiceover'],

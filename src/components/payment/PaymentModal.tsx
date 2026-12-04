@@ -17,9 +17,9 @@ import {
 } from 'lucide-react';
 import { PaymentTransaction, SubscriptionPlan } from '../../types';
 import { BUSINESS_SUPPORT } from '../../lib/constants';
-import { useVizoraStore } from '../../lib/store';
+import { getRequestAuthHeaders, useVizoraStore } from '../../lib/store';
 import { safeFetchJson } from '../../lib/http';
-import { getSupabaseAccessToken, isSupabaseConfigured } from '../../lib/supabaseClient';
+import { isSupabaseConfigured } from '../../lib/supabaseClient';
 import { isUuid, recordOrderAndPaymentInSupabase } from '../../lib/supabaseData';
 
 interface PaymentModalProps {
@@ -99,6 +99,8 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
     const txn = store.recordPaymentAndUpgrade(plan, paymentMethod, txRef, {
       order,
       payment,
+      newBalance: serverResp.newBalance,
+      creditsAdded: serverResp.creditsAdded,
       receiptId: serverResp.receiptId,
     });
     setVerifiedTransaction(txn);
@@ -112,9 +114,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
     setErrorMsg(null);
 
     try {
-      const token = await getSupabaseAccessToken();
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (token) headers.Authorization = `Bearer ${token}`;
+      const headers = await getRequestAuthHeaders(true);
 
       const generatedRef = `pay_rzp_${Date.now()}`;
       const { ok, data, error } = await safeFetchJson('/api/payment/verify', {
@@ -159,9 +159,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
     setErrorMsg(null);
 
     try {
-      const token = await getSupabaseAccessToken();
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (token) headers.Authorization = `Bearer ${token}`;
+      const headers = await getRequestAuthHeaders(true);
 
       const cleanUtr = upiUtr.trim();
       const { ok, data, error } = await safeFetchJson('/api/payment/verify', {

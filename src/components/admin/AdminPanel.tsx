@@ -62,7 +62,6 @@ import {
   SupabaseConnectionTestResult,
   SupportTicket,
   User,
-  VoiceCloneRecord,
 } from '../../types';
 import {
   BUSINESS_SUPPORT,
@@ -146,7 +145,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onNavigate, onRequireLog
   const [serverTickets, setServerTickets] = useState<SupportTicket[]>([]);
   const [serverUsageLogs, setServerUsageLogs] = useState<ProviderUsageLog[]>([]);
   const [serverErrorLogs, setServerErrorLogs] = useState<ProviderUsageLog[]>([]);
-  const [serverVoiceClones, setServerVoiceClones] = useState<VoiceCloneRecord[]>([]);
   const [providers, setProviders] = useState<AIProviderConfig[]>(INITIAL_AI_PROVIDERS);
   const [editableTools, setEditableTools] = useState<AIToolSetting[]>(aiTools);
   const [testingProviders, setTestingProviders] = useState(false);
@@ -219,9 +217,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onNavigate, onRequireLog
     admin003: string;
     schema004?: string;
     schema005?: string;
+    schema006?: string;
   } | null>(null);
   const [sqlEditorTab, setSqlEditorTab] = useState<
-    'admin_promote' | 'admin_credits' | 'admin_audit' | 'schema001' | 'schema002' | 'admin003' | 'schema004' | 'schema005'
+    'admin_promote' | 'admin_credits' | 'admin_audit' | 'schema001' | 'schema002' | 'admin003' | 'schema004' | 'schema005' | 'schema006'
   >('admin_promote');
   const [sqlTargetEmail, setSqlTargetEmail] = useState('ramanwhitebanger@gmail.com');
   const [sqlTargetRole, setSqlTargetRole] = useState<'super_admin' | 'admin' | 'customer'>('super_admin');
@@ -287,7 +286,6 @@ WHERE lower(p.email) = lower('ramanwhitebanger@gmail.com');`);
       if (Array.isArray(data.aiProviders)) setProviders(data.aiProviders);
       if (Array.isArray(data.providerUsageLogs)) setServerUsageLogs(data.providerUsageLogs);
       if (Array.isArray(data.errorLogs)) setServerErrorLogs(data.errorLogs);
-      if (Array.isArray(data.voiceClones)) setServerVoiceClones(data.voiceClones);
       if (Array.isArray(data.aiTools)) {
         setEditableTools(data.aiTools);
         store.saveAITools(data.aiTools);
@@ -1082,8 +1080,8 @@ WHERE lower(p.email) = lower('ramanwhitebanger@gmail.com');`);
                       <span className="font-black text-white tabular-nums">{serverUsageLogs.length}</span>
                     </div>
                     <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-between">
-                      <span className="text-slate-400">Custom Voice Clones</span>
-                      <span className="font-black text-purple-300 tabular-nums">{serverVoiceClones.length}</span>
+                      <span className="text-slate-400">Provider Error Logs</span>
+                      <span className="font-black text-purple-300 tabular-nums">{serverErrorLogs.length}</span>
                     </div>
                     <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-between">
                       <span className="text-slate-400">Design Templates</span>
@@ -1632,7 +1630,7 @@ WHERE lower(p.email) = lower('ramanwhitebanger@gmail.com');`);
                     [
                       { key: 'designStudio', label: 'Canva-Style Design Studio', desc: 'Fabric.js multi-page editor & PDF/PNG exports' },
                       { key: 'videoStudio', label: 'CapCut-Style Video Studio', desc: '5-track timeline, stickers, LUTs & MP4/WebM export' },
-                      { key: 'voiceStudio', label: 'ElevenLabs AI Voice Studio', desc: 'TTS, Voice Cloning, Voice Changer, SFX, Music & Dubbing' },
+                      { key: 'voiceStudio', label: 'AI Voice & Music Studio', desc: 'Gemini Speech TTS, Multi-Speaker Dialogue, Lyria Music & Transcription' },
                       { key: 'photoEditor', label: 'Photo Studio', desc: 'Canvas filters, crop, text & retouching' },
                       { key: 'aiTools', label: 'AI Tools Hub', desc: 'Image, Video, Audio & Content generation tools' },
                       { key: 'aiAssistant', label: 'AI Creative Assistant', desc: 'Multi-step campaign planner & cross-studio pipeline' },
@@ -2007,9 +2005,28 @@ WHERE lower(p.email) = lower('ramanwhitebanger@gmail.com');`);
                             <span className="text-purple-400">{plan.durationLabel}</span>
                           </div>
                           <button
-                            onClick={() => {
-                              store.updatePlan(plan.id, { enabled: !plan.enabled });
-                              showToast(`${plan.name} ${!plan.enabled ? 'enabled' : 'disabled'}.`);
+                            onClick={async () => {
+                              const nextEnabled = !plan.enabled;
+                              store.updatePlan(plan.id, { enabled: nextEnabled });
+                              const token = getAdminAuthToken();
+                              if (token) {
+                                const { ok, data, error } = await safeFetchJson(`/api/admin/plans/${plan.id}`, {
+                                  method: 'PUT',
+                                  headers: {
+                                    'Content-Type': 'application/json',
+                                    Authorization: `Bearer ${token}`,
+                                  },
+                                  body: JSON.stringify({ enabled: nextEnabled }),
+                                });
+                                if (ok && data?.plan) {
+                                  store.updatePlan(plan.id, data.plan);
+                                } else if (!ok) {
+                                  store.updatePlan(plan.id, { enabled: plan.enabled });
+                                  showToast(data?.error || error || 'Failed to persist plan toggle.', 'error');
+                                  return;
+                                }
+                              }
+                              showToast(`${plan.name} ${nextEnabled ? 'enabled' : 'disabled'}.`);
                             }}
                             className={`px-2.5 py-1 rounded-lg font-bold ${
                               plan.enabled ? 'bg-emerald-500/20 text-emerald-300' : 'bg-rose-500/20 text-rose-300'
@@ -2055,17 +2072,35 @@ WHERE lower(p.email) = lower('ramanwhitebanger@gmail.com');`);
                             </select>
                             <div className="flex gap-2">
                               <button
-                                onClick={() => {
-                                  store.updatePlan(plan.id, {
+                                onClick={async () => {
+                                  const updates = {
                                     priceINR: editPrice,
                                     monthlyEquivalentINR:
                                       editPrice > 0 ? editPrice / (plan.durationMonths || 1) : 0,
                                     aiCreditsPerMonth: editCredits,
                                     storageGB: editStorage,
                                     badge: (editBadge as any) || undefined,
-                                  });
+                                  };
+                                  const token = getAdminAuthToken();
+                                  if (token) {
+                                    const { ok, data, error } = await safeFetchJson(`/api/admin/plans/${plan.id}`, {
+                                      method: 'PUT',
+                                      headers: {
+                                        'Content-Type': 'application/json',
+                                        Authorization: `Bearer ${token}`,
+                                      },
+                                      body: JSON.stringify(updates),
+                                    });
+                                    if (!ok) {
+                                      showToast(data?.error || error || 'Failed to save plan changes.', 'error');
+                                      return;
+                                    }
+                                    store.updatePlan(plan.id, data?.plan || updates);
+                                  } else {
+                                    store.updatePlan(plan.id, updates);
+                                  }
                                   setEditingPlanId(null);
-                                  showToast('Plan updated.');
+                                  showToast('Plan updated & synced.');
                                 }}
                                 className="flex-1 py-1.5 rounded-lg bg-emerald-600 text-white font-bold"
                               >
@@ -2126,8 +2161,7 @@ WHERE lower(p.email) = lower('ramanwhitebanger@gmail.com');`);
                       </h2>
                       <p className="text-xs text-slate-400 mt-1">
                         Server-side API keys are managed securely via environment Secrets (
-                        <code className="font-mono text-purple-300">GEMINI_API_KEY</code> and{' '}
-                        <code className="font-mono text-purple-300">ELEVENLABS_API_KEY</code>) and never exposed in browser code.
+                        <code className="font-mono text-purple-300">GEMINI_API_KEY</code>) and never exposed in browser code.
                       </p>
                     </div>
                     <button
@@ -2179,7 +2213,7 @@ WHERE lower(p.email) = lower('ramanwhitebanger@gmail.com');`);
                   </div>
                 </div>
 
-                {/* Telemetry, Voice Clones & Error Logs */}
+                {/* Telemetry & Error Logs */}
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
                   <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3 text-xs">
                     <div className="flex items-center justify-between">
@@ -2220,31 +2254,16 @@ WHERE lower(p.email) = lower('ramanwhitebanger@gmail.com');`);
 
                   <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3 text-xs">
                     <h3 className="text-sm font-bold text-white font-['Space_Grotesk']">
-                      Voice Clones ({serverVoiceClones.length}) & Error Logs ({serverErrorLogs.length})
+                      Provider Error Logs ({serverErrorLogs.length})
                     </h3>
-                    {serverErrorLogs.length > 0 && (
-                      <div className="space-y-2 max-h-36 overflow-y-auto">
-                        {serverErrorLogs.slice(0, 8).map((errLog) => (
+                    {serverErrorLogs.length === 0 ? (
+                      <p className="text-slate-500 py-6 text-center">No provider errors recorded. Failed calls auto-refund customer credits.</p>
+                    ) : (
+                      <div className="space-y-2 max-h-72 overflow-y-auto">
+                        {serverErrorLogs.slice(0, 12).map((errLog) => (
                           <div key={errLog.id} className="p-2.5 rounded-xl bg-rose-950/50 border border-rose-900 text-rose-200">
                             <p className="font-bold">{errLog.endpoint} ({errLog.providerId})</p>
                             <p className="text-[11px] text-rose-300">{errLog.errorMessage || 'Upstream provider error'}</p>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                    {serverVoiceClones.length === 0 ? (
-                      <p className="text-slate-500 py-4 text-center">No consent-verified custom voice clones created yet.</p>
-                    ) : (
-                      <div className="divide-y divide-slate-800 max-h-40 overflow-y-auto">
-                        {serverVoiceClones.map((vc) => (
-                          <div key={vc.voiceId} className="py-2 flex items-center justify-between gap-2">
-                            <div>
-                              <p className="font-bold text-white">{vc.name}</p>
-                              <p className="text-slate-400">{vc.language.toUpperCase()} • {vc.userId}</p>
-                            </div>
-                            <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-purple-500/20 text-purple-300">
-                              {vc.consentConfirmed ? 'Verified' : 'Pending'}
-                            </span>
                           </div>
                         ))}
                       </div>
@@ -2513,6 +2532,9 @@ GROUP BY plan_id, plan_name;`;
                 if (tab === 'schema005') {
                   return sqlScripts?.schema005 || '-- Loading 005_admin_auth_rbac.sql from server...';
                 }
+                if (tab === 'schema006') {
+                  return sqlScripts?.schema006 || '-- Loading 006_credits_plans_rbac.sql from server...';
+                }
                 return sqlScripts?.admin003 || '-- Loading 003_admin_sql.sql from server...';
               };
 
@@ -2533,6 +2555,7 @@ GROUP BY plan_id, plan_name;`;
                   admin003: '003_admin_sql.sql',
                   schema004: '004_orders_enquiries_media.sql',
                   schema005: '005_admin_auth_rbac.sql',
+                  schema006: '006_credits_plans_rbac.sql',
                 };
                 const blob = new Blob([sqlEditorText], { type: 'text/sql;charset=utf-8' });
                 const url = URL.createObjectURL(blob);
@@ -2710,6 +2733,7 @@ GROUP BY plan_id, plan_name;`;
                           { id: 'admin003', label: '003 Full Admin SQL Toolkit' },
                           { id: 'schema004', label: '004 Orders, Enquiries & Media' },
                           { id: 'schema005', label: '005 Admin Auth & RBAC' },
+                          { id: 'schema006', label: '006 Credits (20 Free) & Plans' },
                         ] as const
                       ).map((preset) => (
                         <button

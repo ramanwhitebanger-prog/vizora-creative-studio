@@ -1,8 +1,8 @@
 import React, { useState } from 'react';
 import { X, Coins, Check, ArrowRight, ShieldCheck, AlertCircle, CreditCard, QrCode } from 'lucide-react';
-import { useVizoraStore } from '../../lib/store';
+import { getRequestAuthHeaders, useVizoraStore } from '../../lib/store';
 import { safeFetchJson } from '../../lib/http';
-import { getSupabaseAccessToken, isSupabaseConfigured } from '../../lib/supabaseClient';
+import { isSupabaseConfigured } from '../../lib/supabaseClient';
 import { isUuid, recordOrderAndPaymentInSupabase } from '../../lib/supabaseData';
 
 interface RechargeModalProps {
@@ -55,9 +55,7 @@ export const RechargeModal: React.FC<RechargeModalProps> = ({ isOpen, onClose })
     try {
       const orderRef = `VIZ-CR-${Date.now().toString().slice(-6)}`;
       const txRef = method === 'upi' ? upiUtr.trim() : `pay_cr_${Date.now()}`;
-      const token = await getSupabaseAccessToken();
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (token) headers.Authorization = `Bearer ${token}`;
+      const headers = await getRequestAuthHeaders(true);
 
       const { ok, data, error } = await safeFetchJson('/api/payment/verify', {
         method: 'POST',
@@ -112,7 +110,7 @@ export const RechargeModal: React.FC<RechargeModalProps> = ({ isOpen, onClose })
         selectedPack.priceINR,
         method,
         data.transactionRef || txRef,
-        { order, payment, receiptId: data.receiptId }
+        { order, payment, newBalance: data.newBalance, receiptId: data.receiptId }
       );
 
       setSuccess(true);

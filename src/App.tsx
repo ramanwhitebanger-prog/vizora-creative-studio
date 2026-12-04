@@ -22,6 +22,7 @@ import { PaymentModal } from './components/payment/PaymentModal';
 import { RechargeModal } from './components/payment/RechargeModal';
 import { DesignStudio } from './components/design/DesignStudio';
 import { VoiceStudio } from './components/voice/VoiceStudio';
+import { VizoraAIAudioStudio } from './components/audio/VizoraAIAudioStudio';
 import { SharedMediaLibrary } from './components/media/SharedMediaLibrary';
 import { AICreativeAssistant } from './components/assistant/AICreativeAssistant';
 import {
@@ -34,6 +35,7 @@ import {
   SubscriptionPlan,
   VideoProject,
 } from './types';
+import { VIZORA_LOGO_URL } from './lib/constants';
 import { getAdminAuthToken, setAdminAuthToken, useVizoraStore } from './lib/store';
 import { getSupabaseClient } from './lib/supabaseClient';
 import { safeFetchJson } from './lib/http';
@@ -74,8 +76,18 @@ export default function App() {
   const [pendingPhotoImageUrl, setPendingPhotoImageUrl] = useState<string | null>(null);
   const [pendingToolId, setPendingToolId] = useState<string | undefined>(undefined);
   const [pendingToolPrompt, setPendingToolPrompt] = useState<string | undefined>(undefined);
+  const [splashStage, setSplashStage] = useState<'visible' | 'fading' | 'hidden'>('visible');
 
-  // Sync admin tool configuration from server on startup
+  useEffect(() => {
+    const fadeTimer = setTimeout(() => setSplashStage('fading'), 650);
+    const hideTimer = setTimeout(() => setSplashStage('hidden'), 1050);
+    return () => {
+      clearTimeout(fadeTimer);
+      clearTimeout(hideTimer);
+    };
+  }, []);
+
+  // Sync admin tool and plan configuration from server on startup
   useEffect(() => {
     safeFetchJson('/api/public/tools').then(({ ok, data }) => {
       if (ok && data?.success && Array.isArray(data.tools)) {
@@ -83,6 +95,11 @@ export default function App() {
       }
       if (ok && data?.announcementBanner) {
         store.updateAdminSettings({ announcementBanner: data.announcementBanner });
+      }
+    });
+    safeFetchJson('/api/public/plans').then(({ ok, data }) => {
+      if (ok && data?.success && Array.isArray(data.plans)) {
+        store.savePlans(data.plans);
       }
     });
   }, [store]);
@@ -250,6 +267,26 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex flex-col bg-white text-slate-900 font-sans selection:bg-blue-600 selection:text-white">
+      {splashStage !== 'hidden' && (
+        <div
+          aria-hidden={splashStage === 'fading'}
+          className={`fixed inset-0 z-50 flex flex-col items-center justify-center bg-white/95 backdrop-blur-md transition-opacity duration-400 ${
+            splashStage === 'fading' ? 'opacity-0 pointer-events-none' : 'opacity-100'
+          }`}
+        >
+          <div className="relative flex items-center justify-center">
+            <div className="absolute w-44 h-44 sm:w-52 sm:h-52 rounded-full bg-gradient-to-tr from-blue-500/20 via-purple-500/20 to-pink-500/20 blur-2xl animate-pulse" />
+            <img
+              src={VIZORA_LOGO_URL}
+              alt="Vizora Creativity Studio"
+              loading="eager"
+              decoding="async"
+              fetchPriority="high"
+              className="relative w-32 h-32 sm:w-40 sm:h-40 object-contain vizora-logo-fade-in"
+            />
+          </div>
+        </div>
+      )}
       <Navbar
         currentTab={currentTab}
         onNavigate={(tab) => {
@@ -324,6 +361,12 @@ export default function App() {
           <AudioEditor
             initialProject={activeProject?.type === 'audio' ? (activeProject as AudioProject) : null}
           />
+        )}
+
+        {currentTab === 'ai-audio-studio' && (
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
+            <VizoraAIAudioStudio onNavigate={(tab) => setCurrentTab(tab)} />
+          </div>
         )}
 
         {currentTab === 'ai-tools' && (

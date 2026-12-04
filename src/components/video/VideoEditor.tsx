@@ -57,7 +57,12 @@ import {
   VIDEO_LUT_PRESETS,
   VIDEO_STICKER_ASSETS,
 } from '../../lib/constants';
-import { useVizoraStore } from '../../lib/store';
+import {
+  generateRequestId,
+  getAdminAuthToken,
+  getRequestAuthHeaders,
+  useVizoraStore,
+} from '../../lib/store';
 import { safeFetchJson } from '../../lib/http';
 
 interface VideoEditorProps {
@@ -78,6 +83,8 @@ export const VideoEditor: React.FC<VideoEditorProps> = ({ initialProject, onNavi
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const bgAudioRef = useRef<HTMLAudioElement | null>(null);
   const srtInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingAutoPlayRef = useRef(false);
+  const isAdminSession = Boolean(getAdminAuthToken()) || user.role === 'admin';
 
   const [projectId, setProjectId] = useState<string>(
     initialProject?.id || `proj_vid_${Date.now()}`
@@ -189,7 +196,7 @@ export const VideoEditor: React.FC<VideoEditorProps> = ({ initialProject, onNavi
   // Playback & Workspace Navigation
   const [activeClipIndex, setActiveClipIndex] = useState(0);
   const [activeToolPanel, setActiveToolPanel] = useState<
-    'media' | 'effects' | 'text' | 'captions' | 'stickers' | 'audio'
+    'media' | 'effects' | 'text' | 'captions' | 'stickers' | 'audio' | 'ai_video'
   >('media');
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -197,6 +204,13 @@ export const VideoEditor: React.FC<VideoEditorProps> = ({ initialProject, onNavi
   const [timelineZoom, setTimelineZoom] = useState(1);
   const [isMuted, setIsMuted] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
+
+  // AI Video Generator Tab State
+  const [aiVideoPrompt, setAiVideoPrompt] = useState('');
+  const [aiVideoStatus, setAiVideoStatus] = useState<string | null>(null);
+  const [isGeneratingVideo, setIsGeneratingVideo] = useState(false);
+  const [generatedAiVideoUrl, setGeneratedAiVideoUrl] = useState<string | null>(null);
+  const [aiVideoError, setAiVideoError] = useState<string | null>(null);
 
   // Undo / Redo History
   const [historyStack, setHistoryStack] = useState<TimelineSnapshot[]>([]);
@@ -429,23 +443,65 @@ export const VideoEditor: React.FC<VideoEditorProps> = ({ initialProject, onNavi
 
   const activeClip = clips[activeClipIndex] || clips[0];
 
+  const clipSegments = React.useMemo(() => {
+    let cursor = 0;
+    return clips.map((clip, index) => {
+      const segDur = Math.max(0.25, (clip.endTime || clip.duration || 5) - (clip.startTime || 0));
+      const segStart = cursor;
+      cursor += segDur;
+      return { clip, index, segStart, segEnd: cursor, segDur };
+    });
+  }, [clips]);
+
   useEffect(() => {
-    if (activeClip && videoRef.current) {
-      if (videoRef.current.src !== activeClip.sourceUrl) {
-        videoRef.current.src = activeClip.sourceUrl;
+    const sum = clipSegments.reduce((s, seg) => s + seg.segDur, 0);
+    setTotalDuration(Number(Math.max(1, sum).toFixed(1)));
+  }, [clipSegments]);
+
+  useEffect(() => {
+    const vid = videoRef.current;
+    if (!activeClip || !vid) return;
+
+    const currentAttrSrc = vid.getAttribute('src') || '';
+    const needsLoad = currentAttrSrc !== activeClip.sourceUrl;
+
+    let rate = cinematicEffect === 'slow_motion' ? 0.5 : activeClip.speed || 1;
+    if (activeClip.speedRampPreset === 'hero') rate = 0.65;
+    else if (activeClip.speedRampPreset === 'bullet') rate = 1.65;
+    else if (activeClip.speedRampPreset === 'montage') rate = 1.35;
+
+    const applyPlaybackParams = () => {
+      vid.playbackRate = Math.max(0.25, Math.min(4, rate));
+      vid.volume = isMuted ? 0 : activeClip.volume ?? 1;
+    };
+
+    if (needsLoad) {
+      const onReady = () => {
+        vid.removeEventListener('loadeddata', onReady);
+        vid.currentTime = activeClip.startTime || 0;
+        applyPlaybackParams();
+        if (pendingAutoPlayRef.current) {
+          pendingAutoPlayRef.current = false;
+          void vid.play().catch(() => {});
+        }
+      };
+      vid.addEventListener('loadeddata', onReady);
+      vid.src = activeClip.sourceUrl;
+      vid.load();
+    } else {
+      applyPlaybackParams();
+      if (pendingAutoPlayRef.current) {
+        pendingAutoPlayRef.current = false;
+        vid.currentTime = activeClip.startTime || 0;
+        void vid.play().catch(() => {});
       }
-      let rate = cinematicEffect === 'slow_motion' ? 0.5 : activeClip.speed || 1;
-      if (activeClip.speedRampPreset === 'hero') rate = 0.65;
-      else if (activeClip.speedRampPreset === 'bullet') rate = 1.65;
-      else if (activeClip.speedRampPreset === 'montage') rate = 1.35;
-      videoRef.current.playbackRate = Math.max(0.25, Math.min(4, rate));
-      videoRef.current.volume = isMuted ? 0 : activeClip.volume ?? 1;
     }
   }, [activeClipIndex, activeClip, isMuted, cinematicEffect]);
 
   // Compute reverse playback stepping when clip.reverse is toggled
   useEffect(() => {
     if (!isPlaying || !activeClip?.reverse || !videoRef.current) return;
+    const seg = clipSegments[activeClipIndex];
     const interval = setInterval(() => {
       if (!videoRef.current) return;
       const nextT = videoRef.current.currentTime - 0.05 * (activeClip.speed || 1);
@@ -454,17 +510,22 @@ export const VideoEditor: React.FC<VideoEditorProps> = ({ initialProject, onNavi
       } else {
         videoRef.current.currentTime = nextT;
       }
-      setCurrentTime(videoRef.current.currentTime);
+      const localElapsed = Math.max(0, videoRef.current.currentTime - activeClip.startTime);
+      setCurrentTime(Number(((seg?.segStart || 0) + localElapsed).toFixed(2)));
     }, 50);
     return () => clearInterval(interval);
-  }, [isPlaying, activeClip]);
+  }, [isPlaying, activeClip, activeClipIndex, clipSegments]);
 
   const handleTimeUpdate = () => {
     if (!videoRef.current || activeClip?.reverse) return;
     const t = videoRef.current.currentTime;
-    setCurrentTime(t);
-    if (activeClip && t >= activeClip.endTime && isPlaying) {
+    const seg = clipSegments[activeClipIndex];
+    const localElapsed = Math.max(0, t - (activeClip?.startTime || 0));
+    setCurrentTime(Number(((seg?.segStart || 0) + localElapsed).toFixed(2)));
+
+    if (activeClip && t >= activeClip.endTime - 0.05 && isPlaying) {
       if (activeClipIndex < clips.length - 1) {
+        pendingAutoPlayRef.current = true;
         setActiveClipIndex(activeClipIndex + 1);
       } else {
         videoRef.current.pause();
@@ -477,10 +538,9 @@ export const VideoEditor: React.FC<VideoEditorProps> = ({ initialProject, onNavi
   const handleLoadedMetadata = () => {
     if (!videoRef.current) return;
     const dur = Math.round(videoRef.current.duration) || 15;
-    setTotalDuration(dur);
     setClips((prev) =>
       prev.map((c, idx) =>
-        idx === activeClipIndex && c.duration === 15
+        idx === activeClipIndex && c.duration === 15 && !c.id.includes('_a') && !c.id.includes('_b')
           ? { ...c, duration: dur, endTime: dur }
           : c
       )
@@ -494,11 +554,22 @@ export const VideoEditor: React.FC<VideoEditorProps> = ({ initialProject, onNavi
       bgAudioRef.current?.pause();
       setIsPlaying(false);
     } else {
-      if (activeClip && videoRef.current.currentTime < activeClip.startTime) {
-        videoRef.current.currentTime = activeClip.startTime;
-      }
-      if (!activeClip?.reverse) {
-        void videoRef.current.play();
+      if (currentTime >= totalDuration - 0.15 && clips.length > 0) {
+        pendingAutoPlayRef.current = true;
+        setActiveClipIndex(0);
+        setCurrentTime(0);
+        if (videoRef.current.getAttribute('src') === clips[0].sourceUrl) {
+          videoRef.current.currentTime = clips[0].startTime || 0;
+          if (!clips[0].reverse) void videoRef.current.play().catch(() => {});
+          pendingAutoPlayRef.current = false;
+        }
+      } else {
+        if (activeClip && videoRef.current.currentTime < activeClip.startTime) {
+          videoRef.current.currentTime = activeClip.startTime;
+        }
+        if (!activeClip?.reverse) {
+          void videoRef.current.play().catch(() => {});
+        }
       }
       if (bgAudioRef.current && audioTracks.length > 0) {
         bgAudioRef.current.volume = audioTracks[0].volume;
@@ -515,8 +586,17 @@ export const VideoEditor: React.FC<VideoEditorProps> = ({ initialProject, onNavi
       if (typeof nearest === 'number') target = nearest;
     }
     setCurrentTime(target);
-    if (videoRef.current) {
-      videoRef.current.currentTime = target;
+    const owningSeg =
+      clipSegments.find((s) => target >= s.segStart && target <= s.segEnd) ||
+      clipSegments[clipSegments.length - 1];
+    if (owningSeg && videoRef.current) {
+      const localSeek = owningSeg.clip.startTime + Math.max(0, target - owningSeg.segStart);
+      if (owningSeg.index !== activeClipIndex) {
+        setActiveClipIndex(owningSeg.index);
+      }
+      if (videoRef.current.getAttribute('src') === owningSeg.clip.sourceUrl) {
+        videoRef.current.currentTime = localSeek;
+      }
     }
   };
 
@@ -889,8 +969,12 @@ export const VideoEditor: React.FC<VideoEditorProps> = ({ initialProject, onNavi
   // Real AI Captions & ASR Subtitles
   const handleGenerateAICaptions = async () => {
     const cost = store.getToolCost('ai_auto_captions');
-    if (user.aiCreditsBalance < cost) {
-      showNotify(`Insufficient credits (${cost} required for AI Captions).`);
+    if (!isAdminSession && user.aiCreditsBalance < cost) {
+      showNotify(
+        user.aiCreditsBalance === 0
+          ? 'Free credits used. Please upgrade your subscription to generate AI Captions.'
+          : `Insufficient credits (${cost} required for AI Captions).`
+      );
       return;
     }
     if (!captionDialogueInput.trim()) {
@@ -899,18 +983,19 @@ export const VideoEditor: React.FC<VideoEditorProps> = ({ initialProject, onNavi
     }
     setIsGeneratingCaptions(true);
     try {
+      const headers = await getRequestAuthHeaders(true);
       const { ok, data, error } = await safeFetchJson('/api/ai/transcribe', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           dialogueText: captionDialogueInput,
           language: captionLanguage,
           toolId: 'ai_auto_captions',
           toolName: 'Video Editor AI Captions',
+          requestId: generateRequestId(),
           userId: user.id,
           userEmail: user.email,
           userName: user.name,
-          clientBalance: user.aiCreditsBalance,
         }),
       });
       if (!ok || !data?.success) {
@@ -922,13 +1007,15 @@ export const VideoEditor: React.FC<VideoEditorProps> = ({ initialProject, onNavi
         return;
       }
 
-      store.syncCreditsFromServer(
-        data.creditsBalance,
-        'deduction',
-        'AI Video Auto Captions',
-        -data.creditsUsed,
-        `Generated ${captionLanguage} timeline subtitles`
-      );
+      if (typeof data.creditsBalance === 'number') {
+        store.syncCreditsFromServer(
+          data.creditsBalance,
+          data.creditsUsed > 0 ? 'deduction' : undefined,
+          'AI Video Auto Captions',
+          data.creditsUsed > 0 ? -data.creditsUsed : undefined,
+          `Generated ${captionLanguage} timeline subtitles`
+        );
+      }
       if (data.historyItem) store.addGenerationHistory(data.historyItem);
 
       if (Array.isArray(data.segments) && data.segments.length > 0) {
@@ -953,6 +1040,127 @@ export const VideoEditor: React.FC<VideoEditorProps> = ({ initialProject, onNavi
       showNotify(err?.message || 'Unable to reach AI Caption service.');
     } finally {
       setIsGeneratingCaptions(false);
+    }
+  };
+
+  // AI Text-to-Video Generation (with async job polling)
+  const handleGenerateAIVideo = async () => {
+    const cost = store.getToolCost('ai_video_gen');
+    if (!isAdminSession && user.aiCreditsBalance < cost) {
+      setAiVideoError(
+        user.aiCreditsBalance === 0
+          ? 'All 20 free credits have been used. Upgrade your subscription or buy credits to generate AI videos.'
+          : `Insufficient credits (${cost} required).`
+      );
+      return;
+    }
+    if (!aiVideoPrompt.trim()) {
+      setAiVideoError('Describe the scene, camera movement, and lighting for your AI clip.');
+      return;
+    }
+    setIsGeneratingVideo(true);
+    setAiVideoError(null);
+    setAiVideoStatus('Submitting AI video job...');
+    setGeneratedAiVideoUrl(null);
+
+    try {
+      const headers = await getRequestAuthHeaders(true);
+      const { ok, data, error } = await safeFetchJson('/api/ai/video', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          prompt: aiVideoPrompt.trim(),
+          aspectRatio: aspectRatio === '9:16' ? '9:16' : '16:9',
+          duration: '5s',
+          resolution: '720p',
+          toolId: 'ai_video_gen',
+          toolName: 'Video Studio AI Generator',
+          requestId: generateRequestId(),
+          userId: user.id,
+          userEmail: user.email,
+          userName: user.name,
+        }),
+      });
+
+      if (!ok || !data?.success) {
+        if (typeof data?.creditsBalance === 'number') {
+          store.syncCreditsFromServer(data.creditsBalance);
+        }
+        setAiVideoError(data?.error || error || 'AI Video generation failed.');
+        setIsGeneratingVideo(false);
+        setAiVideoStatus(null);
+        return;
+      }
+
+      let finalUrl = data.videoUrl as string | undefined;
+      let finalBalance = data.creditsBalance as number | undefined;
+      let finalUsed = (data.creditsUsed as number | undefined) ?? cost;
+      let finalHistory = data.historyItem;
+
+      if (!finalUrl && data.status === 'processing' && data.jobId) {
+        setAiVideoStatus('Rendering AI video frames (this takes ~10-25s)...');
+        const pollHeaders = await getRequestAuthHeaders(false);
+        for (let i = 0; i < 28; i++) {
+          await new Promise((r) => setTimeout(r, 2500));
+          const pollRes = await safeFetchJson(`/api/ai/jobs/${data.jobId}`, {
+            headers: pollHeaders,
+          });
+          if (!pollRes.ok) continue;
+          const job = pollRes.data;
+          if (typeof job?.creditsBalance === 'number') finalBalance = job.creditsBalance;
+          if (job?.status === 'completed' && job?.videoUrl) {
+            finalUrl = job.videoUrl;
+            finalUsed = job.creditsUsed ?? finalUsed;
+            finalHistory = job.historyItem || finalHistory;
+            break;
+          }
+          if (job?.status === 'failed') {
+            if (typeof job?.creditsBalance === 'number') {
+              store.syncCreditsFromServer(job.creditsBalance);
+            }
+            if (job?.historyItem) store.addGenerationHistory(job.historyItem);
+            setAiVideoError(job?.error || 'AI Video generation failed; credits refunded.');
+            setIsGeneratingVideo(false);
+            setAiVideoStatus(null);
+            return;
+          }
+        }
+      }
+
+      if (!finalUrl) {
+        setAiVideoError('Video job is taking longer than expected. Check History in a moment.');
+        setIsGeneratingVideo(false);
+        setAiVideoStatus(null);
+        return;
+      }
+
+      if (typeof finalBalance === 'number') {
+        store.syncCreditsFromServer(
+          finalBalance,
+          finalUsed > 0 ? 'deduction' : undefined,
+          'AI Video Clip',
+          finalUsed > 0 ? -finalUsed : undefined,
+          `Video Studio AI: ${aiVideoPrompt.slice(0, 28)}`
+        );
+      }
+      store.addMediaItem({
+        title: `AI Clip: ${aiVideoPrompt.slice(0, 24)}`,
+        mediaType: 'video',
+        sourceStudio: 'video',
+        fileFormat: 'mp4',
+        url: finalUrl,
+        sizeMB: 6.2,
+        tags: ['ai-video', 'timeline'],
+      });
+      if (finalHistory) store.addGenerationHistory(finalHistory);
+      setGeneratedAiVideoUrl(finalUrl);
+      setAiVideoStatus(null);
+      showNotify('AI Video clip generated! Click "Add Clip to Timeline" to insert.');
+    } catch (err: any) {
+      setAiVideoError(err?.message || 'Unable to reach AI video generator.');
+      setAiVideoStatus(null);
+    } finally {
+      setIsGeneratingVideo(false);
     }
   };
 
@@ -1115,18 +1323,57 @@ export const VideoEditor: React.FC<VideoEditorProps> = ({ initialProject, onNavi
       return;
     }
 
+    const exportSegments = clipSegments.length
+      ? clipSegments
+      : [{ clip: activeClip, index: 0, segStart: 0, segEnd: 10, segDur: 10 }];
     const renderDuration = Math.max(
-      2,
-      Math.min(20, (activeClip?.endTime || 10) - (activeClip?.startTime || 0))
+      1,
+      Math.min(25, exportSegments.reduce((sum, seg) => sum + seg.segDur, 0))
     );
-    const drawCompositeFrame = (tSec: number) => {
+
+    const resolveExportSegment = (globalSec: number) => {
+      const seg =
+        exportSegments.find((s) => globalSec >= s.segStart && globalSec <= s.segEnd) ||
+        exportSegments[exportSegments.length - 1];
+      const localSec = (seg.clip?.startTime || 0) + Math.max(0, globalSec - seg.segStart);
+      return { clip: seg.clip, localSec };
+    };
+
+    let currentLoadedExportSrc = vid.getAttribute('src') || '';
+    const ensureVideoSourceAndSeek = async (sourceUrl: string, localSec: number) => {
+      if (currentLoadedExportSrc !== sourceUrl) {
+        await new Promise<void>((resolve) => {
+          const done = () => {
+            vid.removeEventListener('loadeddata', done);
+            resolve();
+          };
+          vid.addEventListener('loadeddata', done);
+          vid.src = sourceUrl;
+          vid.load();
+          setTimeout(done, 1500);
+        });
+        currentLoadedExportSrc = sourceUrl;
+      }
+      vid.currentTime = localSec;
+      await new Promise<void>((resolve) => {
+        const onSeeked = () => {
+          vid.removeEventListener('seeked', onSeeked);
+          resolve();
+        };
+        vid.addEventListener('seeked', onSeeked);
+        setTimeout(onSeeked, 80);
+      });
+    };
+
+    const drawCompositeFrame = (tSec: number, clipRef?: VideoClip) => {
+      const targetClip = clipRef || activeClip;
       ctx.save();
       ctx.fillStyle = '#000000';
       ctx.fillRect(0, 0, width, height);
       ctx.filter = computeCanvasFilterString();
 
       const zoom =
-        (activeClip?.cropZoom || 1) *
+        (targetClip?.cropZoom || 1) *
         (cinematicEffect === 'zoom_in'
           ? 1 + (tSec / renderDuration) * 0.2
           : cinematicEffect === 'zoom_out'
@@ -1137,8 +1384,8 @@ export const VideoEditor: React.FC<VideoEditorProps> = ({ initialProject, onNavi
       if (cinematicEffect === 'shake') {
         ctx.translate(Math.sin(tSec * 28) * 10, Math.cos(tSec * 24) * 8);
       }
-      if (activeClip?.rotation) {
-        ctx.rotate((activeClip.rotation * Math.PI) / 180);
+      if (targetClip?.rotation) {
+        ctx.rotate((targetClip.rotation * Math.PI) / 180);
       }
       ctx.scale(zoom, zoom);
       ctx.drawImage(vid, -width / 2, -height / 2, width, height);
@@ -1236,7 +1483,9 @@ export const VideoEditor: React.FC<VideoEditorProps> = ({ initialProject, onNavi
         exportFormat === 'mp4' && typeof (window as any).VideoEncoder !== 'undefined';
 
       if (canUseWebCodecsMp4) {
-        setExportStatusText(`Encoding real ${exportResolution} ${exportFps}fps MP4 (H.264)...`);
+        setExportStatusText(
+          `Encoding ${clips.length} clip(s) to ${exportResolution} ${exportFps}fps MP4 (H.264)...`
+        );
         const target = new ArrayBufferTarget();
         const muxer = new Muxer({
           target,
@@ -1261,24 +1510,17 @@ export const VideoEditor: React.FC<VideoEditorProps> = ({ initialProject, onNavi
           framerate: exportFps,
         });
 
-        const totalFrames = Math.min(exportFps * 6, Math.round(renderDuration * exportFps));
-        const startT = activeClip?.startTime || 0;
+        const totalFrames = Math.min(exportFps * 12, Math.round(renderDuration * exportFps));
         vid.pause();
 
         for (let f = 0; f < totalFrames; f++) {
           if (encoderError) throw encoderError;
-          const tSec = startT + f / exportFps;
-          vid.currentTime = tSec;
-          await new Promise<void>((resolve) => {
-            const onSeeked = () => {
-              vid.removeEventListener('seeked', onSeeked);
-              resolve();
-            };
-            vid.addEventListener('seeked', onSeeked);
-            setTimeout(resolve, 60);
-          });
-
-          drawCompositeFrame(tSec);
+          const globalSec = (f / totalFrames) * renderDuration;
+          const { clip: segClip, localSec } = resolveExportSegment(globalSec);
+          if (segClip?.sourceUrl) {
+            await ensureVideoSourceAndSeek(segClip.sourceUrl, localSec);
+          }
+          drawCompositeFrame(globalSec, segClip);
           const FrameCtor = (window as any).VideoFrame;
           const frame = new FrameCtor(canvas, {
             timestamp: Math.round((f * 1_000_000) / exportFps),
@@ -1290,13 +1532,18 @@ export const VideoEditor: React.FC<VideoEditorProps> = ({ initialProject, onNavi
 
         await encoder.flush();
         muxer.finalize();
+        if (activeClip?.sourceUrl && currentLoadedExportSrc !== activeClip.sourceUrl) {
+          vid.src = activeClip.sourceUrl;
+        }
         const blob = new Blob([target.buffer], { type: 'video/mp4' });
         finalizeDownload(blob, 'MP4', 'mp4');
         return;
       }
 
-      // Real MediaRecorder Canvas Stream Capture (WebM / MP4 fallback)
-      setExportStatusText(`Recording real ${exportResolution} ${exportFps}fps stream...`);
+      // Real MediaRecorder Canvas Stream Capture across all timeline clips
+      setExportStatusText(
+        `Recording ${clips.length} clip(s) at ${exportResolution} ${exportFps}fps...`
+      );
       const stream = canvas.captureStream(exportFps);
       const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp9')
         ? 'video/webm;codecs=vp9'
@@ -1315,29 +1562,41 @@ export const VideoEditor: React.FC<VideoEditorProps> = ({ initialProject, onNavi
         recorder.onstop = () => resolve(new Blob(chunks, { type: mimeType }));
       });
 
-      vid.currentTime = activeClip?.startTime || 0;
-      await vid.play();
       recorder.start(200);
+      const totalRenderMs = Math.min(renderDuration * 1000, 12000);
+      let globalElapsedMs = 0;
 
-      const maxMs = Math.min(renderDuration * 1000, 8000);
-      const startedAt = performance.now();
+      for (const seg of exportSegments) {
+        if (globalElapsedMs >= totalRenderMs) break;
+        const segBudgetMs = Math.min(seg.segDur * 1000, totalRenderMs - globalElapsedMs);
+        await ensureVideoSourceAndSeek(seg.clip.sourceUrl, seg.clip.startTime || 0);
+        await vid.play().catch(() => {});
+        const segStartedAt = performance.now();
 
-      await new Promise<void>((resolve) => {
-        const tick = () => {
-          const elapsed = performance.now() - startedAt;
-          drawCompositeFrame(vid.currentTime);
-          setExportProgress(Math.min(95, Math.round((elapsed / maxMs) * 95)));
-          if (elapsed >= maxMs || vid.ended) {
-            resolve();
-          } else {
-            requestAnimationFrame(tick);
-          }
-        };
-        requestAnimationFrame(tick);
-      });
+        await new Promise<void>((resolve) => {
+          const tick = () => {
+            const elapsedSeg = performance.now() - segStartedAt;
+            const globalSec = (globalElapsedMs + elapsedSeg) / 1000;
+            drawCompositeFrame(globalSec, seg.clip);
+            setExportProgress(
+              Math.min(95, Math.round(((globalElapsedMs + elapsedSeg) / totalRenderMs) * 95))
+            );
+            if (elapsedSeg >= segBudgetMs || vid.ended) {
+              resolve();
+            } else {
+              requestAnimationFrame(tick);
+            }
+          };
+          requestAnimationFrame(tick);
+        });
+        vid.pause();
+        globalElapsedMs += segBudgetMs;
+      }
 
       recorder.stop();
-      vid.pause();
+      if (activeClip?.sourceUrl && currentLoadedExportSrc !== activeClip.sourceUrl) {
+        vid.src = activeClip.sourceUrl;
+      }
       const blob = await donePromise;
       finalizeDownload(blob, 'WEBM', 'webm');
     } catch (err: any) {
@@ -1472,9 +1731,10 @@ export const VideoEditor: React.FC<VideoEditorProps> = ({ initialProject, onNavi
         {/* Left Tools & Assets Drawer (Cols 1-4) */}
         <div className="lg:col-span-4 border-r border-slate-800 bg-slate-900/60 flex flex-col">
           {/* Drawer Tabs */}
-          <div className="grid grid-cols-6 border-b border-slate-800 text-[10px] font-bold">
+          <div className="grid grid-cols-7 border-b border-slate-800 text-[10px] font-bold">
             {[
               { id: 'media', label: 'Media', icon: Film },
+              { id: 'ai_video', label: 'AI Video', icon: Wand2 },
               { id: 'effects', label: 'FX/LUT', icon: Sparkles },
               { id: 'text', label: 'Text', icon: Type },
               { id: 'captions', label: 'Captions', icon: Captions },
@@ -2161,6 +2421,105 @@ export const VideoEditor: React.FC<VideoEditorProps> = ({ initialProject, onNavi
                 ))}
               </div>
             )}
+
+            {activeToolPanel === 'ai_video' && (
+              <div className="space-y-3 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                    AI Text-to-Video Generator
+                  </span>
+                  <span className="px-2 py-0.5 rounded bg-slate-800 text-amber-300 font-bold text-[10px]">
+                    {isAdminSession
+                      ? 'Admin Unlimited'
+                      : `${store.getToolCost('ai_video_gen')} cr`}
+                  </span>
+                </div>
+
+                {aiVideoError && (
+                  <div className="p-2.5 rounded-xl bg-rose-950/60 border border-rose-800 text-rose-200 space-y-2">
+                    <p>{aiVideoError}</p>
+                    {!isAdminSession && user.aiCreditsBalance <= 0 && onNavigate && (
+                      <button
+                        type="button"
+                        onClick={() => onNavigate('pricing')}
+                        className="px-3 py-1 rounded-lg bg-amber-400 text-slate-950 font-bold"
+                      >
+                        Upgrade Plan / Buy Credits
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                <textarea
+                  rows={4}
+                  value={aiVideoPrompt}
+                  onChange={(e) => setAiVideoPrompt(e.target.value)}
+                  placeholder="Describe your scene: e.g., Slow-motion aerial drone pan over misty mountains at golden hour, cinematic 4k..."
+                  className="w-full p-2.5 rounded-xl bg-slate-900 border border-slate-700 text-white"
+                />
+
+                <div className="flex items-center justify-between text-[11px] text-slate-400">
+                  <span>Target Ratio: {aspectRatio === '9:16' ? '9:16 Vertical' : '16:9 Landscape'}</span>
+                  <span>5s • 720p MP4</span>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleGenerateAIVideo}
+                  disabled={isGeneratingVideo}
+                  className="w-full py-2.5 rounded-xl bg-gradient-to-r from-purple-600 to-blue-600 text-white font-bold flex items-center justify-center gap-1.5 disabled:opacity-50"
+                >
+                  {isGeneratingVideo ? (
+                    <>
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                      {aiVideoStatus || 'Generating AI Video...'}
+                    </>
+                  ) : (
+                    <>
+                      <Wand2 className="w-3.5 h-3.5" />
+                      {isAdminSession
+                        ? 'Generate AI Video (Admin Unlimited)'
+                        : `Generate AI Video (${store.getToolCost('ai_video_gen')} cr)`}
+                    </>
+                  )}
+                </button>
+
+                {generatedAiVideoUrl && (
+                  <div className="p-2.5 rounded-xl bg-slate-900 border border-slate-700 space-y-2">
+                    <video
+                      src={generatedAiVideoUrl}
+                      controls
+                      className="w-full max-h-40 rounded-lg bg-black"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        pushHistory();
+                        setClips((prev) => [
+                          ...prev,
+                          {
+                            id: `clip_ai_${Date.now()}`,
+                            name: `AI: ${aiVideoPrompt.slice(0, 18) || 'Scene'}`,
+                            sourceUrl: generatedAiVideoUrl,
+                            duration: 5,
+                            startTime: 0,
+                            endTime: 5,
+                            volume: 1,
+                            speed: 1,
+                            transitionIn: 'fade',
+                          },
+                        ]);
+                        showNotify('AI Video clip added to timeline!');
+                      }}
+                      className="w-full py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center justify-center gap-1"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Add Clip to Timeline
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
 
@@ -2173,7 +2532,15 @@ export const VideoEditor: React.FC<VideoEditorProps> = ({ initialProject, onNavi
               ref={videoRef}
               onTimeUpdate={handleTimeUpdate}
               onLoadedMetadata={handleLoadedMetadata}
-              onEnded={() => setIsPlaying(false)}
+              onEnded={() => {
+                if (activeClipIndex < clips.length - 1) {
+                  pendingAutoPlayRef.current = true;
+                  setActiveClipIndex(activeClipIndex + 1);
+                } else {
+                  bgAudioRef.current?.pause();
+                  setIsPlaying(false);
+                }
+              }}
               style={{
                 filter: computeCanvasFilterString(),
                 transform: `rotate(${activeClip?.rotation || 0}deg) scale(${computeDynamicZoom()})`,

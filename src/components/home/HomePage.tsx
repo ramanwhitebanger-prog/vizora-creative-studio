@@ -68,11 +68,13 @@ export const HomePage: React.FC<HomePageProps> = ({ onNavigate, onOpenAuth }) =>
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 relative z-10 text-center">
           {/* Official Brand Emblem */}
           <div className="flex justify-center mb-6">
-            <div className="inline-flex items-center gap-3 px-4 py-2 rounded-2xl bg-white border border-slate-200 shadow-xs">
+            <div className="inline-flex items-center gap-3 px-4 py-2 rounded-2xl bg-white/90 backdrop-blur-xs border border-purple-200/70 shadow-xs hover:shadow-[0_0_20px_rgba(139,92,246,0.28)] transition-all duration-300 group">
               <img
                 src={VIZORA_LOGO_URL}
-                alt="Vizora Creative Studio"
-                className="h-9 sm:h-11 w-auto object-contain"
+                alt="Vizora Creativity Studio"
+                loading="eager"
+                decoding="async"
+                className="h-11 sm:h-12 w-auto object-contain vizora-logo-hover-glow"
               />
               <span className="hidden sm:inline text-xs font-bold text-slate-600 border-l border-slate-200 pl-3">
                 Multi-Track Video, Design, Voice, Photo & AI SaaS
@@ -190,10 +192,10 @@ export const HomePage: React.FC<HomePageProps> = ({ onNavigate, onOpenAuth }) =>
                 <AudioWaveform className="w-6 h-6" />
               </div>
               <h3 className="font-bold text-lg text-slate-900 group-hover:text-purple-600 transition-colors">
-                ElevenLabs AI Voice Studio
+                AI Voice & Music Studio
               </h3>
               <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-                Hindi & English neural TTS, voice cloning, voice changer, SFX, Lyria AI music, Scribe STT, and dubbing.
+                Hindi & English Gemini TTS, multi-speaker dialogue, Lyria AI music tracks, and Speech-to-Text.
               </p>
               <div className="mt-4 text-xs font-bold text-purple-600 flex items-center gap-1">
                 Open AI Voice Studio <ArrowRight className="w-3.5 h-3.5" />
@@ -209,10 +211,10 @@ export const HomePage: React.FC<HomePageProps> = ({ onNavigate, onOpenAuth }) =>
                 <ImageIcon className="w-6 h-6" />
               </div>
               <h3 className="font-bold text-lg text-slate-900 group-hover:text-fuchsia-600 transition-colors">
-                AI Photo & Image Studio
+                Photoshop-Style Photo Studio
               </h3>
               <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-                Curve adjustments, instant background removal, filters, watermarks, shapes, and PNG/WebP export.
+                Layered blending, brush/eraser, crop & resize, AI BG removal, AI enhance, and PNG/JPG/WebP export.
               </p>
               <div className="mt-4 text-xs font-bold text-fuchsia-600 flex items-center gap-1">
                 Open Photo Canvas <ArrowRight className="w-3.5 h-3.5" />
