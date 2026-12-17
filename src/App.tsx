@@ -20,14 +20,8 @@ import { AboutPage } from './components/about/AboutPage';
 import { ContactSupport } from './components/support/ContactSupport';
 import { PaymentModal } from './components/payment/PaymentModal';
 import { RechargeModal } from './components/payment/RechargeModal';
-import { DesignStudio } from './components/design/DesignStudio';
-import { VoiceStudio } from './components/voice/VoiceStudio';
-import { VizoraAIAudioStudio } from './components/audio/VizoraAIAudioStudio';
-import { SharedMediaLibrary } from './components/media/SharedMediaLibrary';
-import { AICreativeAssistant } from './components/assistant/AICreativeAssistant';
 import {
   AudioProject,
-  DesignProject,
   PaymentTransaction,
   PhotoProject,
   Project,
@@ -253,8 +247,7 @@ export default function App() {
     setPendingToolPrompt(extra?.prompt);
 
     if (type === 'video') setCurrentTab('video-editor');
-    else if (type === 'design') setCurrentTab('design-studio');
-    else if (type === 'photo') setCurrentTab('photo-editor');
+    else if (type === 'design' || type === 'photo') setCurrentTab('photo-editor');
     else if (type === 'audio') setCurrentTab('audio-editor');
     else if (type === 'ai' || type === 'content') setCurrentTab('ai-tools');
 
@@ -308,19 +301,6 @@ export default function App() {
           />
         )}
 
-        {currentTab === 'design-studio' && (
-          studioFlags.designStudio ? (
-            <DesignStudio
-              initialProject={activeProject?.type === 'design' ? (activeProject as DesignProject) : null}
-              onNavigate={(tab) => setCurrentTab(tab)}
-            />
-          ) : (
-            <div className="py-24 text-center text-sm text-slate-600">
-              Design Studio is currently disabled by administrator.
-            </div>
-          )
-        )}
-
         {currentTab === 'video-editor' && (
           studioFlags.videoStudio ? (
             <VideoEditor
@@ -330,16 +310,6 @@ export default function App() {
           ) : (
             <div className="py-24 text-center text-sm text-slate-600">
               Video Studio is currently disabled by administrator.
-            </div>
-          )
-        )}
-
-        {currentTab === 'voice-studio' && (
-          studioFlags.voiceStudio ? (
-            <VoiceStudio onNavigate={(tab) => setCurrentTab(tab)} />
-          ) : (
-            <div className="py-24 text-center text-sm text-slate-600">
-              AI Voice Studio is currently disabled by administrator.
             </div>
           )
         )}
@@ -363,12 +333,6 @@ export default function App() {
           />
         )}
 
-        {currentTab === 'ai-audio-studio' && (
-          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
-            <VizoraAIAudioStudio onNavigate={(tab) => setCurrentTab(tab)} />
-          </div>
-        )}
-
         {currentTab === 'ai-tools' && (
           studioFlags.aiTools ? (
             <AIToolsStudio
@@ -384,25 +348,6 @@ export default function App() {
               AI Tools Suite is currently disabled by administrator.
             </div>
           )
-        )}
-
-        {currentTab === 'ai-assistant' && (
-          studioFlags.aiAssistant ? (
-            <AICreativeAssistant onNavigate={(tab) => setCurrentTab(tab)} />
-          ) : (
-            <div className="py-24 text-center text-sm text-slate-600">
-              AI Creative Assistant is currently disabled by administrator.
-            </div>
-          )
-        )}
-
-        {currentTab === 'media-library' && (
-          <SharedMediaLibrary
-            onNavigate={(tab) => setCurrentTab(tab)}
-            onOpenInPhotoEditor={(imageUrl) =>
-              handleOpenEditor('photo', undefined, { imageUrl })
-            }
-          />
         )}
 
         {currentTab === 'pricing' && (

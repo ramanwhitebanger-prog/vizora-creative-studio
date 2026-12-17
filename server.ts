@@ -5,8 +5,22 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, Type } from '@google/genai';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import {
+  createVideoGenerationJob,
+  formatGeminiError,
+  generateContentText,
+  generateMusicTrack,
+  generateOrEditImage,
+  generateSpeechAudio,
+  getGeminiClients,
+  hasConfiguredGeminiKey,
+  isPaidKeyRequiredMessage,
+  normalizeVideoParams,
+  parseValidatedMediaInput,
+  pollVideoGenerationJob,
+  transcribeOrCaptionAudio,
+} from './src/server/geminiService.ts';
 
 dotenv.config();
 
@@ -666,49 +680,8 @@ async function verifyCustomerJwtIfPresent(req: Request): Promise<{ id: string; e
 }
 
 // ==========================================
-// Server-Side Gemini AI Client & Retry Helper
+// Server-Side Provider Telemetry & Boot State
 // ==========================================
-function hasConfiguredGeminiKey(): boolean {
-  const apiKey = process.env.GEMINI_API_KEY;
-  return Boolean(
-    apiKey &&
-      apiKey.trim().length > 10 &&
-      apiKey.trim() !== 'MY_GEMINI_API_KEY'
-  );
-}
-
-function getAiClient(): GoogleGenAI | null {
-  if (!hasConfiguredGeminiKey()) {
-    return null;
-  }
-  return new GoogleGenAI({
-    apiKey: process.env.GEMINI_API_KEY!.trim(),
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
-}
-
-async function withRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
-  let lastErr: any;
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    try {
-      return await fn();
-    } catch (err: any) {
-      lastErr = err;
-      const msg = String(err?.message || err);
-      const isTransient = msg.includes('429') || msg.includes('503') || msg.includes('UNAVAILABLE');
-      if (!isTransient || attempt === maxRetries) {
-        throw err;
-      }
-      await new Promise((r) => setTimeout(r, 700 * Math.pow(2, attempt)));
-    }
-  }
-  throw lastErr;
-}
-
 function recordProviderUsage(entry: {
   userId?: string;
   providerId: string;
@@ -735,12 +708,21 @@ function recordProviderUsage(entry: {
 
 // Refresh initial provider configuration state at boot
 serverState.aiProviders = serverState.aiProviders.map((p) => {
-  if (p.providerId.startsWith('gemini_') || p.providerId === 'lyria_music') {
+  if (p.providerId === 'gemini_text' || p.providerId === 'gemini_tts' || p.providerId === 'gemini_asr') {
     return {
       ...p,
       status: hasConfiguredGeminiKey() ? 'connected' : 'configuration_required',
       lastError: hasConfiguredGeminiKey()
         ? undefined
+        : 'GEMINI_API_KEY is not configured in server environment secrets.',
+    };
+  }
+  if (p.providerId === 'gemini_image' || p.providerId === 'gemini_video' || p.providerId === 'lyria_music') {
+    return {
+      ...p,
+      status: hasConfiguredGeminiKey() ? (p.status === 'api_error' ? 'api_error' : 'configuration_required') : 'configuration_required',
+      lastError: hasConfiguredGeminiKey()
+        ? p.lastError
         : 'GEMINI_API_KEY is not configured in server environment secrets.',
     };
   }
@@ -759,6 +741,23 @@ interface ExecutionActor {
 }
 
 const processedIdempotencyResults = new Map<string, { timestamp: number; statusCode: number; payload: any }>();
+const inFlightRequests = new Set<string>();
+const inFlightVideoPolls = new Map<string, Promise<any>>();
+
+function cacheIdempotencyResult(key: string, statusCode: number, payload: any) {
+  if (!key) return;
+  processedIdempotencyResults.set(key, { timestamp: Date.now(), statusCode, payload });
+  if (processedIdempotencyResults.size > 500) {
+    const cutoff = Date.now() - 30 * 60 * 1000;
+    for (const [k, v] of processedIdempotencyResults.entries()) {
+      if (v.timestamp < cutoff || processedIdempotencyResults.size > 500) {
+        processedIdempotencyResults.delete(k);
+      } else {
+        break;
+      }
+    }
+  }
+}
 
 function ensureUserRecord(userId: string, userEmail?: string, userName?: string): ServerUser {
   const id = (userId || 'usr_guest').trim();
@@ -845,8 +844,20 @@ async function resolveExecutionActor(
     }
   }
 
-  // 3. Fallback customer lookup (never trusts client-supplied balances or admin role claims)
+  // 3. Fallback customer lookup (never trusts client-supplied balances, admin role claims, or unverified Supabase UUIDs)
   const rawId = String(body.userId || 'usr_guest').trim();
+  const supa = getSupabaseAdmin();
+  if (supa && UUID_REGEX.test(rawId)) {
+    const guestUser = ensureUserRecord('usr_guest');
+    return {
+      userId: 'usr_guest',
+      email: undefined,
+      isAdmin: false,
+      isGuest: true,
+      serverUser: guestUser,
+    };
+  }
+
   const isGuest = !rawId || rawId === 'usr_guest';
   const serverUser = ensureUserRecord(rawId, body.userEmail, body.userName);
   return {
@@ -1030,6 +1041,20 @@ async function reserveActorCredits(
 
   // Local / serverState fallback when Supabase service role isn't configured
   const user = actor.serverUser;
+  if (requestId) {
+    const existingDed = serverState.creditTransactions.find(
+      (t) => t.userId === user.id && t.referenceId === requestId && t.type === 'deduction'
+    );
+    if (existingDed) {
+      return {
+        ok: true,
+        cost,
+        bypassed: false,
+        balanceAfter: user.aiCreditsBalance,
+      };
+    }
+  }
+
   if (user.aiCreditsBalance < cost) {
     return {
       ok: false,
@@ -1064,6 +1089,7 @@ async function refundActorCredits(
 ): Promise<number> {
   if (actor.isAdmin || cost <= 0) return actor.serverUser.aiCreditsBalance;
 
+  const refundRefId = requestId ? `refund:${requestId}` : undefined;
   const supa = getSupabaseAdmin();
   if (supa && UUID_REGEX.test(actor.userId)) {
     try {
@@ -1080,6 +1106,21 @@ async function refundActorCredits(
         actor.serverUser.aiCreditsBalance = bal;
         persistServerState();
         return bal;
+      }
+
+      if (refundRefId) {
+        const { data: existingRef } = await supa
+          .from('credit_transactions')
+          .select('balance_after')
+          .eq('user_id', actor.userId)
+          .eq('reference_id', refundRefId)
+          .eq('type', 'refund')
+          .maybeSingle();
+        if (existingRef) {
+          const bal = Number(existingRef.balance_after ?? actor.serverUser.aiCreditsBalance);
+          actor.serverUser.aiCreditsBalance = bal;
+          return bal;
+        }
       }
 
       const { data: wallet } = await supa
@@ -1103,13 +1144,26 @@ async function refundActorCredits(
         type: 'refund',
         balance_after: nextBal,
         description: `Auto-refund: ${reason}`,
-        reference_id: requestId ? `refund:${requestId}` : null,
+        reference_id: refundRefId || null,
       });
       actor.serverUser.aiCreditsBalance = nextBal;
       persistServerState();
       return nextBal;
     } catch (err) {
       console.warn('Supabase refund warning:', err);
+    }
+  }
+
+  // Idempotent local refund guard: never double-refund the same requestId
+  if (refundRefId) {
+    const existingLocalRefund = serverState.creditTransactions.find(
+      (t) =>
+        t.userId === actor.serverUser.id &&
+        t.referenceId === refundRefId &&
+        t.type === 'refund'
+    );
+    if (existingLocalRefund) {
+      return actor.serverUser.aiCreditsBalance;
     }
   }
 
@@ -1123,6 +1177,7 @@ async function refundActorCredits(
     timestamp: new Date().toISOString(),
     balanceAfter: actor.serverUser.aiCreditsBalance,
     description: `Auto-refund: ${reason}`,
+    ...(refundRefId ? { referenceId: refundRefId } : {}),
   });
   persistServerState();
   return actor.serverUser.aiCreditsBalance;
@@ -1487,7 +1542,7 @@ app.post('/api/orders', async (req, res) => {
 });
 
 // ==========================================
-// AI Text / Content Generation Endpoint
+// AI Text / Content Generation Endpoint (Gemini Interactions API)
 // ==========================================
 app.post('/api/ai/content', async (req, res) => {
   const {
@@ -1503,189 +1558,226 @@ app.post('/api/ai/content', async (req, res) => {
     requestId,
   } = req.body || {};
 
-  if (!prompt || !String(prompt).trim()) {
+  if (typeof prompt !== 'string' || !prompt.trim()) {
     return res.status(400).json({ success: false, error: 'Prompt is required.' });
+  }
+  const cleanPrompt = prompt.trim();
+  if (cleanPrompt.length > 30_000) {
+    return res.status(400).json({
+      success: false,
+      error: 'Prompt exceeds maximum allowed length (30,000 characters).',
+    });
   }
 
   const actor = await resolveExecutionActor(req, { userId, userEmail, userName });
-  const idemKey = requestId ? `${actor.userId}:${requestId}` : '';
+  const idemKey = requestId ? `content:${actor.userId}:${requestId}` : '';
   if (idemKey) {
     const cached = processedIdempotencyResults.get(idemKey);
-    if (cached) {
-      return res.status(cached.statusCode).json(cached.payload);
+    if (cached) return res.status(cached.statusCode).json(cached.payload);
+    if (inFlightRequests.has(idemKey)) {
+      return res.status(409).json({ success: false, error: 'Request with this ID is already in progress.' });
     }
+    inFlightRequests.add(idemKey);
   }
 
-  const reservation = await reserveActorCredits(actor, toolId, toolName, requestId);
-  if (!reservation.ok) {
-    return res.status(reservation.status).json({
-      success: false,
-      error: reservation.error,
-      creditsBalance: reservation.balanceAfter,
-    });
-  }
-
-  const ai = getAiClient();
-  if (!ai) {
-    const refundedBal = await refundActorCredits(
-      actor,
-      reservation.cost,
-      toolName,
-      'Gemini API key not configured',
-      requestId
-    );
-    updateProviderStatus('gemini_text', 'configuration_required', 'GEMINI_API_KEY is missing.');
-    const historyItem = recordGenerationHistory({
-      userId: actor.userId,
-      projectName: `${toolName}: ${String(prompt).slice(0, 36)}`,
-      projectType: 'content',
-      toolId,
-      toolName,
-      prompt: String(prompt),
-      status: 'refunded',
-      errorMessage: 'GEMINI_API_KEY is not configured on the server.',
-      usedCredits: 0,
-    });
-    return res.status(503).json({
-      success: false,
-      status: 'configuration_required',
-      refunded: reservation.cost > 0,
-      creditsBalance: refundedBal,
-      historyItem,
-      error:
-        'AI Text API is not configured (GEMINI_API_KEY missing in Secrets). Your credits were automatically refunded.',
-    });
-  }
-
+  let reservation:
+    | { ok: true; cost: number; bypassed: boolean; balanceAfter: number }
+    | { ok: false; status: number; error: string; balanceAfter: number };
   try {
-    let systemInstruction =
-      'You are Vizora Studio AI, an expert multimedia creator, scriptwriter, and digital strategist.';
-    let promptText = String(prompt);
-
-    if (tool === 'instagram_caption') {
-      systemInstruction =
-        'Generate 3 high-converting Instagram captions with hooks, story body, CTA, and 20 strategic hashtags.';
-      promptText = `Topic: ${prompt}. Context/Tone: ${context}. Language: ${language}`;
-    } else if (tool === 'youtube_title') {
-      systemInstruction =
-        'Generate 5 high-CTR viral YouTube titles, a compelling video description intro, and 15 SEO keywords/tags.';
-      promptText = `Video concept: ${prompt}. Category: ${context}. Language: ${language}`;
-    } else if (tool === 'video_script') {
-      systemInstruction =
-        'Generate a complete production-ready video script with [0-3s Hook], [Visual Scene Cues], [Voiceover], [B-Roll/SFX], and [Call to Action].';
-      promptText = `Topic: ${prompt}. Style/Length: ${context || '60 seconds'}. Language: ${language}`;
-    } else if (tool === 'ad_copy') {
-      systemInstruction =
-        'Generate 3 high-ROAS advertisement copy variations (Primary Text, Headline, CTA) suitable for Meta Ads, Google Search, and WhatsApp promotions.';
-      promptText = `Product/Offer: ${prompt}. Target Audience/Tone: ${context}. Language: ${language}`;
-    } else if (tool === 'product_description') {
-      systemInstruction =
-        'Write a conversion-focused e-commerce product description with a persuasive headline, 5 benefit-driven bullet points, and SEO keywords.';
-      promptText = `Product: ${prompt}. Platform/Context: ${context}. Language: ${language}`;
-    } else if (tool === 'social_ideas') {
-      systemInstruction =
-        'Generate 10 high-engagement content ideas across Reels, Carousels, and Shorts with hook line and visual concept for each.';
-      promptText = `Niche/Brand: ${prompt}. Audience: ${context}. Language: ${language}`;
-    } else if (tool === 'subtitles_generator') {
-      systemInstruction =
-        'Generate accurate, synchronized SRT format subtitles with timestamps (00:00:01,000 --> 00:00:04,000) in the requested language (including bilingual English/Hindi/Hinglish when requested).';
-      promptText = `Dialogue/Script: ${prompt}. Language: ${language}. Context: ${context}`;
-    } else if (tool === 'video_summary') {
-      systemInstruction =
-        'Summarize this video transcript into chapter markers with timestamps, key highlights, and a crisp 3-bullet recap.';
-      promptText = `Transcript/Content: ${prompt}. Language: ${language}`;
-    } else if (tool === 'thumbnail_ideas') {
-      systemInstruction =
-        'Provide 4 high-CTR YouTube/Reels thumbnail concepts with Visual Composition, Subject Expression, Bold Text Hook (max 4 words), and Color Palette.';
-      promptText = `Video Title / Concept: ${prompt}. Language: ${language}`;
-    } else if (tool === 'silence_removal_plan') {
-      systemInstruction =
-        'Analyze pacing and create a structured jump-cut edit decision list removing dead air, filler words, and slow transitions.';
-      promptText = `Footage notes/transcript: ${prompt}`;
-    } else if (tool === 'hashtags') {
-      systemInstruction =
-        'Generate 30 strategic hashtags grouped into: High-reach trending (5), Niche specific (15), Brand/Community (10).';
-      promptText = `Niche/Topic: ${prompt}. Language: ${language}`;
-    } else {
-      promptText = `Tool: ${toolName}. Request: ${prompt}. Context: ${context}. Language: ${language}`;
+    reservation = await reserveActorCredits(actor, toolId, toolName, requestId);
+    if (!reservation.ok) {
+      return res.status(reservation.status).json({
+        success: false,
+        error: reservation.error,
+        creditsBalance: reservation.balanceAfter,
+      });
     }
 
-    const response = await withRetry(() =>
-      ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: promptText,
-        config: { systemInstruction },
-      })
-    );
-
-    const result = response.text || '';
-    if (!result.trim()) {
-      throw new Error('Model returned an empty response.');
+    if (!getGeminiClients()) {
+      const refundedBal = await refundActorCredits(
+        actor,
+        reservation.cost,
+        toolName,
+        'Gemini API key not configured',
+        requestId
+      );
+      updateProviderStatus('gemini_text', 'configuration_required', 'GEMINI_API_KEY is missing.');
+      recordProviderUsage({
+        userId: actor.userId,
+        providerId: 'gemini_text',
+        endpoint: '/api/ai/content',
+        unitsUsed: 0,
+        unitType: 'chars',
+        estimatedCostUSD: 0,
+        vizoraCreditsCharged: 0,
+        status: 'refunded',
+        errorMessage: 'GEMINI_API_KEY missing',
+      });
+      const historyItem = recordGenerationHistory({
+        userId: actor.userId,
+        projectName: `${toolName}: ${cleanPrompt.slice(0, 36)}`,
+        projectType: 'content',
+        toolId,
+        toolName,
+        prompt: cleanPrompt,
+        status: 'refunded',
+        errorMessage: 'GEMINI_API_KEY is not configured on the server.',
+        usedCredits: 0,
+      });
+      return res.status(503).json({
+        success: false,
+        status: 'configuration_required',
+        refunded: reservation.cost > 0,
+        creditsBalance: refundedBal,
+        historyItem,
+        error:
+          'AI Text API is not configured (GEMINI_API_KEY missing in Secrets). Your credits were automatically refunded.',
+      });
     }
 
-    updateProviderStatus('gemini_text', 'connected');
-    recordProviderUsage({
-      userId: actor.userId,
-      providerId: 'gemini_text',
-      endpoint: '/api/ai/content',
-      unitsUsed: result.length,
-      unitType: 'chars',
-      estimatedCostUSD: Number(((result.length / 1000) * 0.0005).toFixed(4)),
-      vizoraCreditsCharged: reservation.cost,
-      status: 'success',
-    });
-    const historyItem = recordGenerationHistory({
-      userId: actor.userId,
-      projectName: `${toolName}: ${String(prompt).slice(0, 36)}`,
-      projectType: tool === 'subtitles_generator' || tool === 'silence_removal_plan' || tool === 'video_summary' ? 'video' : 'content',
-      toolId,
-      toolName,
-      prompt: String(prompt),
-      outputText: result,
-      status: 'completed',
-      usedCredits: reservation.cost,
-    });
+    try {
+      let systemInstruction =
+        'You are Vizora Studio AI, an expert multimedia creator, scriptwriter, and digital strategist.';
+      let promptText = cleanPrompt;
 
-    const payload = {
-      success: true,
-      result,
-      bypassedCredits: reservation.bypassed,
-      creditsUsed: reservation.cost,
-      creditsBalance: actor.serverUser.aiCreditsBalance,
-      historyItem,
-    };
-    if (idemKey) processedIdempotencyResults.set(idemKey, { timestamp: Date.now(), statusCode: 200, payload });
-    return res.json(payload);
-  } catch (err: any) {
-    console.error('Gemini content generation error:', err);
-    const errMsg = err?.message || 'Failed to generate AI content.';
-    const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, errMsg, requestId);
-    updateProviderStatus('gemini_text', 'api_error', errMsg);
-    const historyItem = recordGenerationHistory({
-      userId: actor.userId,
-      projectName: `${toolName}: ${String(prompt).slice(0, 36)}`,
-      projectType: 'content',
-      toolId,
-      toolName,
-      prompt: String(prompt),
-      status: 'refunded',
-      errorMessage: errMsg,
-      usedCredits: 0,
-    });
+      if (tool === 'instagram_caption') {
+        systemInstruction =
+          'Generate 3 high-converting Instagram captions with hooks, story body, CTA, and 20 strategic hashtags.';
+        promptText = `Topic: ${cleanPrompt}. Context/Tone: ${context}. Language: ${language}`;
+      } else if (tool === 'youtube_title') {
+        systemInstruction =
+          'Generate 5 high-CTR viral YouTube titles, a compelling video description intro, and 15 SEO keywords/tags.';
+        promptText = `Video concept: ${cleanPrompt}. Category: ${context}. Language: ${language}`;
+      } else if (tool === 'video_script') {
+        systemInstruction =
+          'Generate a complete production-ready video script with [0-3s Hook], [Visual Scene Cues], [Voiceover], [B-Roll/SFX], and [Call to Action].';
+        promptText = `Topic: ${cleanPrompt}. Style/Length: ${context || '60 seconds'}. Language: ${language}`;
+      } else if (tool === 'ad_copy') {
+        systemInstruction =
+          'Generate 3 high-ROAS advertisement copy variations (Primary Text, Headline, CTA) suitable for Meta Ads, Google Search, and WhatsApp promotions.';
+        promptText = `Product/Offer: ${cleanPrompt}. Target Audience/Tone: ${context}. Language: ${language}`;
+      } else if (tool === 'product_description') {
+        systemInstruction =
+          'Write a conversion-focused e-commerce product description with a persuasive headline, 5 benefit-driven bullet points, and SEO keywords.';
+        promptText = `Product: ${cleanPrompt}. Platform/Context: ${context}. Language: ${language}`;
+      } else if (tool === 'social_ideas') {
+        systemInstruction =
+          'Generate 10 high-engagement content ideas across Reels, Carousels, and Shorts with hook line and visual concept for each.';
+        promptText = `Niche/Brand: ${cleanPrompt}. Audience: ${context}. Language: ${language}`;
+      } else if (tool === 'subtitles_generator') {
+        systemInstruction =
+          'Generate accurate, synchronized SRT format subtitles with timestamps (00:00:01,000 --> 00:00:04,000) in the requested language (including bilingual English/Hindi/Hinglish when requested).';
+        promptText = `Dialogue/Script: ${cleanPrompt}. Language: ${language}. Context: ${context}`;
+      } else if (tool === 'video_summary') {
+        systemInstruction =
+          'Summarize this video transcript into chapter markers with timestamps, key highlights, and a crisp 3-bullet recap.';
+        promptText = `Transcript/Content: ${cleanPrompt}. Language: ${language}`;
+      } else if (tool === 'thumbnail_ideas') {
+        systemInstruction =
+          'Provide 4 high-CTR YouTube/Reels thumbnail concepts with Visual Composition, Subject Expression, Bold Text Hook (max 4 words), and Color Palette.';
+        promptText = `Video Title / Concept: ${cleanPrompt}. Language: ${language}`;
+      } else if (tool === 'silence_removal_plan') {
+        systemInstruction =
+          'Analyze pacing and create a structured jump-cut edit decision list removing dead air, filler words, and slow transitions.';
+        promptText = `Footage notes/transcript: ${cleanPrompt}`;
+      } else if (tool === 'audio_cleanup') {
+        systemInstruction =
+          'You are an audio mastering engineer. Provide a clean, concrete Web Audio / EQ / noise-gate / de-esser / loudness normalization recipe tailored to the described recording.';
+        promptText = `Recording notes: ${cleanPrompt}. Target Language/Style: ${language} ${context}`;
+      } else if (tool === 'hashtags') {
+        systemInstruction =
+          'Generate 30 strategic hashtags grouped into: High-reach trending (5), Niche specific (15), Brand/Community (10).';
+        promptText = `Niche/Topic: ${cleanPrompt}. Language: ${language}`;
+      } else {
+        promptText = `Tool: ${toolName}. Request: ${cleanPrompt}. Context: ${context}. Language: ${language}`;
+      }
 
-    return res.status(502).json({
-      success: false,
-      status: 'api_error',
-      refunded: reservation.cost > 0,
-      creditsBalance: refundedBal,
-      historyItem,
-      error: `${errMsg}${reservation.cost > 0 ? ` (${reservation.cost} credits automatically refunded.)` : ''}`,
-    });
+      const result = await generateContentText({ promptText, systemInstruction });
+
+      updateProviderStatus('gemini_text', 'connected');
+      recordProviderUsage({
+        userId: actor.userId,
+        providerId: 'gemini_text',
+        endpoint: '/api/ai/content',
+        unitsUsed: result.length,
+        unitType: 'chars',
+        estimatedCostUSD: Number(((result.length / 1000) * 0.0005).toFixed(4)),
+        vizoraCreditsCharged: reservation.cost,
+        status: 'success',
+      });
+      const historyItem = recordGenerationHistory({
+        userId: actor.userId,
+        projectName: `${toolName}: ${cleanPrompt.slice(0, 36)}`,
+        projectType:
+          tool === 'subtitles_generator' ||
+          tool === 'silence_removal_plan' ||
+          tool === 'video_summary'
+            ? 'video'
+            : tool === 'audio_cleanup'
+            ? 'audio'
+            : 'content',
+        toolId,
+        toolName,
+        prompt: cleanPrompt,
+        outputText: result,
+        status: 'completed',
+        usedCredits: reservation.cost,
+      });
+
+      const payload = {
+        success: true,
+        result,
+        bypassedCredits: reservation.bypassed,
+        creditsUsed: reservation.cost,
+        creditsBalance: actor.serverUser.aiCreditsBalance,
+        historyItem,
+      };
+      cacheIdempotencyResult(idemKey, 200, payload);
+      return res.json(payload);
+    } catch (err: any) {
+      console.error('Gemini content generation error:', err);
+      const errMsg = formatGeminiError(err, 'Failed to generate AI content.');
+      const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, errMsg, requestId);
+      updateProviderStatus('gemini_text', 'api_error', errMsg);
+      recordProviderUsage({
+        userId: actor.userId,
+        providerId: 'gemini_text',
+        endpoint: '/api/ai/content',
+        unitsUsed: 0,
+        unitType: 'chars',
+        estimatedCostUSD: 0,
+        vizoraCreditsCharged: 0,
+        status: 'refunded',
+        errorMessage: errMsg,
+      });
+      const historyItem = recordGenerationHistory({
+        userId: actor.userId,
+        projectName: `${toolName}: ${cleanPrompt.slice(0, 36)}`,
+        projectType: 'content',
+        toolId,
+        toolName,
+        prompt: cleanPrompt,
+        status: 'refunded',
+        errorMessage: errMsg,
+        usedCredits: 0,
+      });
+
+      return res.status(502).json({
+        success: false,
+        status: 'api_error',
+        refunded: reservation.cost > 0,
+        creditsBalance: refundedBal,
+        historyItem,
+        error: `${errMsg}${reservation.cost > 0 ? ` (${reservation.cost} credits automatically refunded.)` : ''}`,
+      });
+    }
+  } finally {
+    if (idemKey) inFlightRequests.delete(idemKey);
   }
 });
 
 // ==========================================
-// AI Text-to-Speech Endpoint (Hindi/EN/Hinglish)
+// AI Text-to-Speech & Multi-Speaker Dialogue Endpoint (v1beta Interactions)
 // ==========================================
 app.post('/api/ai/tts', async (req, res) => {
   const {
@@ -1693,6 +1785,7 @@ app.post('/api/ai/tts', async (req, res) => {
     voice = 'Kore',
     style = 'Friendly, studio-grade narrator',
     language = 'English',
+    mode,
     toolId = 'ai_voice_gen',
     toolName = 'AI Voice Generator (TTS)',
     userId = 'usr_guest',
@@ -1701,139 +1794,178 @@ app.post('/api/ai/tts', async (req, res) => {
     requestId,
   } = req.body || {};
 
-  if (!text || !String(text).trim()) {
+  if (typeof text !== 'string' || !text.trim()) {
     return res.status(400).json({ success: false, error: 'Script text is required for TTS.' });
+  }
+  const cleanText = text.trim();
+  if (cleanText.length > 10_000) {
+    return res.status(400).json({
+      success: false,
+      error: 'TTS script exceeds maximum allowed length (10,000 characters).',
+    });
   }
 
   const actor = await resolveExecutionActor(req, { userId, userEmail, userName });
-  const idemKey = requestId ? `${actor.userId}:${requestId}` : '';
+  const idemKey = requestId ? `tts:${actor.userId}:${requestId}` : '';
   if (idemKey) {
     const cached = processedIdempotencyResults.get(idemKey);
     if (cached) return res.status(cached.statusCode).json(cached.payload);
-  }
-
-  const reservation = await reserveActorCredits(actor, toolId, toolName, requestId);
-  if (!reservation.ok) {
-    return res.status(reservation.status).json({
-      success: false,
-      error: reservation.error,
-      creditsBalance: reservation.balanceAfter,
-    });
-  }
-
-  const ai = getAiClient();
-  if (!ai) {
-    const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, 'GEMINI_API_KEY missing', requestId);
-    updateProviderStatus('gemini_tts', 'configuration_required', 'GEMINI_API_KEY is missing.');
-    const historyItem = recordGenerationHistory({
-      userId: actor.userId,
-      projectName: `Voiceover: ${String(text).slice(0, 36)}`,
-      projectType: 'audio',
-      toolId,
-      toolName,
-      prompt: String(text),
-      status: 'refunded',
-      errorMessage: 'GEMINI_API_KEY is not configured.',
-      usedCredits: 0,
-    });
-    return res.status(503).json({
-      success: false,
-      status: 'configuration_required',
-      refunded: reservation.cost > 0,
-      creditsBalance: refundedBal,
-      historyItem,
-      error: 'Speech API is not configured (GEMINI_API_KEY missing). Credits automatically refunded.',
-    });
+    if (inFlightRequests.has(idemKey)) {
+      return res.status(409).json({ success: false, error: 'Request with this ID is already in progress.' });
+    }
+    inFlightRequests.add(idemKey);
   }
 
   try {
-    const response = await withRetry(() =>
-      ai.models.generateContent({
-        model: 'gemini-3.8-flash-lite-tts',
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              {
-                text: String(text),
-                speechMetadata: {
-                  style: `${style}. Language: ${language}`,
-                },
-              } as any,
-            ],
-          },
-        ],
-        config: {
-          responseModalities: ['AUDIO'],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: voice || 'Kore' },
-            },
-          },
-        },
-      })
-    );
-
-    const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-    if (!base64Audio) {
-      throw new Error('TTS model did not return audio waveform data.');
+    const reservation = await reserveActorCredits(actor, toolId, toolName, requestId);
+    if (!reservation.ok) {
+      return res.status(reservation.status).json({
+        success: false,
+        error: reservation.error,
+        creditsBalance: reservation.balanceAfter,
+      });
     }
 
-    const audioDataUrl = `data:audio/wav;base64,${base64Audio}`;
-    updateProviderStatus('gemini_tts', 'connected');
-    const historyItem = recordGenerationHistory({
-      userId: actor.userId,
-      projectName: `Voiceover (${voice}): ${String(text).slice(0, 32)}`,
-      projectType: 'audio',
-      toolId,
-      toolName,
-      prompt: String(text),
-      previewUrl: audioDataUrl,
-      outputText: `Generated ${language} voiceover using ${voice} (${style}).`,
-      status: 'completed',
-      usedCredits: reservation.cost,
-    });
+    if (!getGeminiClients()) {
+      const refundedBal = await refundActorCredits(
+        actor,
+        reservation.cost,
+        toolName,
+        'GEMINI_API_KEY missing',
+        requestId
+      );
+      updateProviderStatus('gemini_tts', 'configuration_required', 'GEMINI_API_KEY is missing.');
+      recordProviderUsage({
+        userId: actor.userId,
+        providerId: 'gemini_tts',
+        endpoint: '/api/ai/tts',
+        unitsUsed: 0,
+        unitType: 'chars',
+        estimatedCostUSD: 0,
+        vizoraCreditsCharged: 0,
+        status: 'refunded',
+        errorMessage: 'GEMINI_API_KEY missing',
+      });
+      const historyItem = recordGenerationHistory({
+        userId: actor.userId,
+        projectName: `Voiceover: ${cleanText.slice(0, 36)}`,
+        projectType: 'audio',
+        toolId,
+        toolName,
+        prompt: cleanText,
+        status: 'refunded',
+        errorMessage: 'GEMINI_API_KEY is not configured.',
+        usedCredits: 0,
+      });
+      return res.status(503).json({
+        success: false,
+        status: 'configuration_required',
+        refunded: reservation.cost > 0,
+        creditsBalance: refundedBal,
+        historyItem,
+        error: 'Speech API is not configured (GEMINI_API_KEY missing). Credits automatically refunded.',
+      });
+    }
 
-    const payload = {
-      success: true,
-      audioDataUrl,
-      bypassedCredits: reservation.bypassed,
-      creditsUsed: reservation.cost,
-      creditsBalance: actor.serverUser.aiCreditsBalance,
-      historyItem,
-    };
-    if (idemKey) processedIdempotencyResults.set(idemKey, { timestamp: Date.now(), statusCode: 200, payload });
-    return res.json(payload);
-  } catch (err: any) {
-    console.error('Gemini TTS error:', err);
-    const errMsg = err?.message || 'Speech synthesis failed.';
-    const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, errMsg, requestId);
-    updateProviderStatus('gemini_tts', 'api_error', errMsg);
-    const historyItem = recordGenerationHistory({
-      userId: actor.userId,
-      projectName: `Voiceover: ${String(text).slice(0, 36)}`,
-      projectType: 'audio',
-      toolId,
-      toolName,
-      prompt: String(text),
-      status: 'refunded',
-      errorMessage: errMsg,
-      usedCredits: 0,
-    });
+    try {
+      const resolvedMode: 'single' | 'dialogue' =
+        mode === 'dialogue' || toolId === 'ai_dialogue_gen' ? 'dialogue' : 'single';
 
-    return res.status(502).json({
-      success: false,
-      status: 'api_error',
-      refunded: reservation.cost > 0,
-      creditsBalance: refundedBal,
-      historyItem,
-      error: `${errMsg}${reservation.cost > 0 ? ` (${reservation.cost} credits automatically refunded.)` : ''}`,
-    });
+      const speech = await generateSpeechAudio({
+        text: cleanText,
+        voice,
+        style,
+        language,
+        mode: resolvedMode,
+      });
+
+      updateProviderStatus('gemini_tts', 'connected');
+      recordProviderUsage({
+        userId: actor.userId,
+        providerId: 'gemini_tts',
+        endpoint: '/api/ai/tts',
+        unitsUsed: cleanText.length,
+        unitType: 'chars',
+        estimatedCostUSD: Number(((cleanText.length / 1000) * 0.002).toFixed(4)),
+        vizoraCreditsCharged: reservation.cost,
+        status: 'success',
+      });
+
+      const historyItem = recordGenerationHistory({
+        userId: actor.userId,
+        projectName:
+          resolvedMode === 'dialogue'
+            ? `Dialogue: ${cleanText.slice(0, 32)}`
+            : `Voiceover (${voice}): ${cleanText.slice(0, 32)}`,
+        projectType: 'audio',
+        toolId,
+        toolName,
+        prompt: cleanText,
+        previewUrl: speech.audioDataUrl,
+        outputText:
+          resolvedMode === 'dialogue'
+            ? `Generated ${language} multi-speaker dialogue (${speech.model}).`
+            : `Generated ${language} voiceover using ${voice} (${style}).`,
+        status: 'completed',
+        usedCredits: reservation.cost,
+      });
+
+      const payload = {
+        success: true,
+        audioDataUrl: speech.audioDataUrl,
+        mimeType: speech.mimeType,
+        model: speech.model,
+        bypassedCredits: reservation.bypassed,
+        creditsUsed: reservation.cost,
+        creditsBalance: actor.serverUser.aiCreditsBalance,
+        historyItem,
+      };
+      cacheIdempotencyResult(idemKey, 200, payload);
+      return res.json(payload);
+    } catch (err: any) {
+      console.error('Gemini TTS error:', err);
+      const errMsg = formatGeminiError(err, 'Speech synthesis failed.');
+      const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, errMsg, requestId);
+      updateProviderStatus('gemini_tts', 'api_error', errMsg);
+      recordProviderUsage({
+        userId: actor.userId,
+        providerId: 'gemini_tts',
+        endpoint: '/api/ai/tts',
+        unitsUsed: 0,
+        unitType: 'chars',
+        estimatedCostUSD: 0,
+        vizoraCreditsCharged: 0,
+        status: 'refunded',
+        errorMessage: errMsg,
+      });
+      const historyItem = recordGenerationHistory({
+        userId: actor.userId,
+        projectName: `Voiceover: ${cleanText.slice(0, 36)}`,
+        projectType: 'audio',
+        toolId,
+        toolName,
+        prompt: cleanText,
+        status: 'refunded',
+        errorMessage: errMsg,
+        usedCredits: 0,
+      });
+
+      return res.status(502).json({
+        success: false,
+        status: 'api_error',
+        refunded: reservation.cost > 0,
+        creditsBalance: refundedBal,
+        historyItem,
+        error: `${errMsg}${reservation.cost > 0 ? ` (${reservation.cost} credits automatically refunded.)` : ''}`,
+      });
+    }
+  } finally {
+    if (idemKey) inFlightRequests.delete(idemKey);
   }
 });
 
 // ==========================================
-// AI Audio Transcription & Subtitles (ASR)
+// AI Audio Transcription & Subtitles (ASR v1beta + Timed Structuring)
 // ==========================================
 app.post('/api/ai/transcribe', async (req, res) => {
   const {
@@ -1849,165 +1981,179 @@ app.post('/api/ai/transcribe', async (req, res) => {
     requestId,
   } = req.body || {};
 
-  if (!audioBase64 && !dialogueText) {
+  const hasAudio = typeof audioBase64 === 'string' && audioBase64.trim().length > 0;
+  const cleanDialogue = typeof dialogueText === 'string' ? dialogueText.trim() : '';
+
+  if (!hasAudio && !cleanDialogue) {
     return res.status(400).json({
       success: false,
       error: 'Please upload an audio/video clip or provide dialogue text to transcribe.',
     });
   }
+  if (cleanDialogue.length > 30_000) {
+    return res.status(400).json({
+      success: false,
+      error: 'Dialogue text exceeds maximum allowed length (30,000 characters).',
+    });
+  }
+
+  let validatedAudio: { data: string; mimeType: string } | undefined;
+  if (hasAudio) {
+    const mediaCheck = parseValidatedMediaInput(audioBase64, mimeType, 'audio', 20 * 1024 * 1024);
+    if (!mediaCheck.ok) {
+      return res.status(400).json({ success: false, error: mediaCheck.error });
+    }
+    validatedAudio = { data: mediaCheck.data, mimeType: mediaCheck.mimeType };
+  }
 
   const actor = await resolveExecutionActor(req, { userId, userEmail, userName });
-  const idemKey = requestId ? `${actor.userId}:${requestId}` : '';
+  const idemKey = requestId ? `transcribe:${actor.userId}:${requestId}` : '';
   if (idemKey) {
     const cached = processedIdempotencyResults.get(idemKey);
     if (cached) return res.status(cached.statusCode).json(cached.payload);
-  }
-
-  const reservation = await reserveActorCredits(actor, toolId, toolName, requestId);
-  if (!reservation.ok) {
-    return res.status(reservation.status).json({
-      success: false,
-      error: reservation.error,
-      creditsBalance: reservation.balanceAfter,
-    });
-  }
-
-  const ai = getAiClient();
-  if (!ai) {
-    const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, 'GEMINI_API_KEY missing', requestId);
-    updateProviderStatus('gemini_asr', 'configuration_required', 'GEMINI_API_KEY is missing.');
-    const historyItem = recordGenerationHistory({
-      userId: actor.userId,
-      projectName: `Subtitles: ${(dialogueText || 'Audio Track').slice(0, 32)}`,
-      projectType: 'video',
-      toolId,
-      toolName,
-      prompt: String(dialogueText || 'Uploaded audio track'),
-      status: 'refunded',
-      errorMessage: 'GEMINI_API_KEY is not configured.',
-      usedCredits: 0,
-    });
-    return res.status(503).json({
-      success: false,
-      status: 'configuration_required',
-      refunded: reservation.cost > 0,
-      creditsBalance: refundedBal,
-      historyItem,
-      error: 'Speech Recognition API is not configured. Credits automatically refunded.',
-    });
+    if (inFlightRequests.has(idemKey)) {
+      return res.status(409).json({ success: false, error: 'Request with this ID is already in progress.' });
+    }
+    inFlightRequests.add(idemKey);
   }
 
   try {
-    let rawOutput = '';
-    if (audioBase64) {
-      const response = await withRetry(() =>
-        ai.models.generateContent({
-          model: 'gemini-3.5-transcribe',
-          contents: {
-            parts: [
-              {
-                inlineData: {
-                  mimeType,
-                  data: String(audioBase64).replace(/^data:[^;]+;base64,/, ''),
-                },
-              },
-              {
-                text: `Transcribe this audio precisely and output JSON ONLY with shape {"fullText": string, "segments": [{"startTime": number, "endTime": number, "textEn": string, "textHi": string}]}. Target language mode: ${language}. Ensure startTime and endTime are seconds as numbers.`,
-              },
-            ],
-          },
-          config: { responseMimeType: 'application/json' },
-        })
-      );
-      rawOutput = response.text || '';
-    } else {
-      const response = await withRetry(() =>
-        ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: `Convert this spoken script into timed subtitle segments (${language}). Return JSON ONLY with shape {"fullText": string, "segments": [{"startTime": number, "endTime": number, "textEn": string, "textHi": string}]}. Script: ${dialogueText}`,
-          config: { responseMimeType: 'application/json' },
-        })
-      );
-      rawOutput = response.text || '';
+    const reservation = await reserveActorCredits(actor, toolId, toolName, requestId);
+    if (!reservation.ok) {
+      return res.status(reservation.status).json({
+        success: false,
+        error: reservation.error,
+        creditsBalance: reservation.balanceAfter,
+      });
     }
 
-    let parsed: any = {};
+    if (!getGeminiClients()) {
+      const refundedBal = await refundActorCredits(
+        actor,
+        reservation.cost,
+        toolName,
+        'GEMINI_API_KEY missing',
+        requestId
+      );
+      updateProviderStatus('gemini_asr', 'configuration_required', 'GEMINI_API_KEY is missing.');
+      recordProviderUsage({
+        userId: actor.userId,
+        providerId: 'gemini_asr',
+        endpoint: '/api/ai/transcribe',
+        unitsUsed: 0,
+        unitType: 'segments',
+        estimatedCostUSD: 0,
+        vizoraCreditsCharged: 0,
+        status: 'refunded',
+        errorMessage: 'GEMINI_API_KEY missing',
+      });
+      const historyItem = recordGenerationHistory({
+        userId: actor.userId,
+        projectName: `Subtitles: ${(cleanDialogue || 'Audio Track').slice(0, 32)}`,
+        projectType: 'video',
+        toolId,
+        toolName,
+        prompt: cleanDialogue || 'Uploaded audio track',
+        status: 'refunded',
+        errorMessage: 'GEMINI_API_KEY is not configured.',
+        usedCredits: 0,
+      });
+      return res.status(503).json({
+        success: false,
+        status: 'configuration_required',
+        refunded: reservation.cost > 0,
+        creditsBalance: refundedBal,
+        historyItem,
+        error: 'Speech Recognition API is not configured. Credits automatically refunded.',
+      });
+    }
+
     try {
-      parsed = JSON.parse(rawOutput);
-    } catch {
-      parsed = { fullText: rawOutput, segments: [] };
+      const output = await transcribeOrCaptionAudio({
+        audioData: validatedAudio,
+        dialogueText: cleanDialogue,
+        language,
+      });
+
+      updateProviderStatus('gemini_asr', 'connected');
+      recordProviderUsage({
+        userId: actor.userId,
+        providerId: 'gemini_asr',
+        endpoint: '/api/ai/transcribe',
+        unitsUsed: output.segments.length || 1,
+        unitType: 'segments',
+        estimatedCostUSD: 0.001,
+        vizoraCreditsCharged: reservation.cost,
+        status: 'success',
+      });
+      const historyItem = recordGenerationHistory({
+        userId: actor.userId,
+        projectName: `Subtitles (${language})`,
+        projectType: 'video',
+        toolId,
+        toolName,
+        prompt: cleanDialogue || 'Audio file transcription',
+        outputText: output.srt || output.text,
+        status: 'completed',
+        usedCredits: reservation.cost,
+      });
+
+      const payload = {
+        success: true,
+        text: output.text,
+        segments: output.segments,
+        srt: output.srt,
+        bypassedCredits: reservation.bypassed,
+        creditsUsed: reservation.cost,
+        creditsBalance: actor.serverUser.aiCreditsBalance,
+        historyItem,
+      };
+      cacheIdempotencyResult(idemKey, 200, payload);
+      return res.json(payload);
+    } catch (err: any) {
+      console.error('Transcription error:', err);
+      const errMsg = formatGeminiError(err, 'Speech recognition failed.');
+      const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, errMsg, requestId);
+      updateProviderStatus('gemini_asr', 'api_error', errMsg);
+      recordProviderUsage({
+        userId: actor.userId,
+        providerId: 'gemini_asr',
+        endpoint: '/api/ai/transcribe',
+        unitsUsed: 0,
+        unitType: 'segments',
+        estimatedCostUSD: 0,
+        vizoraCreditsCharged: 0,
+        status: 'refunded',
+        errorMessage: errMsg,
+      });
+      const historyItem = recordGenerationHistory({
+        userId: actor.userId,
+        projectName: `Subtitles (${language})`,
+        projectType: 'video',
+        toolId,
+        toolName,
+        prompt: cleanDialogue || 'Audio file transcription',
+        status: 'refunded',
+        errorMessage: errMsg,
+        usedCredits: 0,
+      });
+
+      return res.status(502).json({
+        success: false,
+        status: 'api_error',
+        refunded: reservation.cost > 0,
+        creditsBalance: refundedBal,
+        historyItem,
+        error: `${errMsg}${reservation.cost > 0 ? ` (${reservation.cost} credits automatically refunded.)` : ''}`,
+      });
     }
-
-    const segments = Array.isArray(parsed.segments) ? parsed.segments : [];
-    const srt = segments
-      .map((seg: any, i: number) => {
-        const fmt = (sec: number) => {
-          const ms = Math.round((sec % 1) * 1000);
-          const s = Math.floor(sec % 60);
-          const m = Math.floor((sec / 60) % 60);
-          const h = Math.floor(sec / 3600);
-          return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
-        };
-        const line = seg.textHi && seg.textHi !== seg.textEn ? `${seg.textEn}\n${seg.textHi}` : seg.textEn;
-        return `${i + 1}\n${fmt(Number(seg.startTime) || 0)} --> ${fmt(Number(seg.endTime) || 3)}\n${line}`;
-      })
-      .join('\n\n');
-
-    updateProviderStatus('gemini_asr', 'connected');
-    const historyItem = recordGenerationHistory({
-      userId: actor.userId,
-      projectName: `Subtitles (${language})`,
-      projectType: 'video',
-      toolId,
-      toolName,
-      prompt: String(dialogueText || 'Audio file transcription'),
-      outputText: srt || parsed.fullText || rawOutput,
-      status: 'completed',
-      usedCredits: reservation.cost,
-    });
-
-    const payload = {
-      success: true,
-      text: parsed.fullText || rawOutput,
-      segments,
-      srt,
-      bypassedCredits: reservation.bypassed,
-      creditsUsed: reservation.cost,
-      creditsBalance: actor.serverUser.aiCreditsBalance,
-      historyItem,
-    };
-    if (idemKey) processedIdempotencyResults.set(idemKey, { timestamp: Date.now(), statusCode: 200, payload });
-    return res.json(payload);
-  } catch (err: any) {
-    console.error('Transcription error:', err);
-    const errMsg = err?.message || 'Speech recognition failed.';
-    const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, errMsg, requestId);
-    updateProviderStatus('gemini_asr', 'api_error', errMsg);
-    const historyItem = recordGenerationHistory({
-      userId: actor.userId,
-      projectName: `Subtitles (${language})`,
-      projectType: 'video',
-      toolId,
-      toolName,
-      prompt: String(dialogueText || 'Audio file transcription'),
-      status: 'refunded',
-      errorMessage: errMsg,
-      usedCredits: 0,
-    });
-
-    return res.status(502).json({
-      success: false,
-      status: 'api_error',
-      refunded: reservation.cost > 0,
-      creditsBalance: refundedBal,
-      historyItem,
-      error: `${errMsg}${reservation.cost > 0 ? ` (${reservation.cost} credits automatically refunded.)` : ''}`,
-    });
+  } finally {
+    if (idemKey) inFlightRequests.delete(idemKey);
   }
 });
 
 // ==========================================
-// AI Image Generation & Editing Endpoint
+// AI Image Generation & Editing Endpoint (Interactions API)
 // ==========================================
 app.post('/api/ai/image', async (req, res) => {
   const {
@@ -2025,157 +2171,180 @@ app.post('/api/ai/image', async (req, res) => {
     requestId,
   } = req.body || {};
 
-  if (!prompt || !String(prompt).trim()) {
+  if (typeof prompt !== 'string' || !prompt.trim()) {
     return res.status(400).json({ success: false, error: 'Image prompt is required.' });
+  }
+  const cleanPrompt = prompt.trim();
+  if (cleanPrompt.length > 4_000) {
+    return res.status(400).json({
+      success: false,
+      error: 'Image prompt exceeds maximum allowed length (4,000 characters).',
+    });
+  }
+
+  let validatedImage: { data: string; mimeType: string } | undefined;
+  if (typeof imageBase64 === 'string' && imageBase64.trim()) {
+    const imgCheck = parseValidatedMediaInput(imageBase64, imageMimeType, 'image', 15 * 1024 * 1024);
+    if (!imgCheck.ok) {
+      return res.status(400).json({ success: false, error: imgCheck.error });
+    }
+    validatedImage = { data: imgCheck.data, mimeType: imgCheck.mimeType };
   }
 
   const actor = await resolveExecutionActor(req, { userId, userEmail, userName });
-  const idemKey = requestId ? `${actor.userId}:${requestId}` : '';
+  const idemKey = requestId ? `image:${actor.userId}:${requestId}` : '';
   if (idemKey) {
     const cached = processedIdempotencyResults.get(idemKey);
     if (cached) return res.status(cached.statusCode).json(cached.payload);
-  }
-
-  const reservation = await reserveActorCredits(actor, toolId, toolName, requestId);
-  if (!reservation.ok) {
-    return res.status(reservation.status).json({
-      success: false,
-      error: reservation.error,
-      creditsBalance: reservation.balanceAfter,
-    });
-  }
-
-  const ai = getAiClient();
-  if (!ai) {
-    const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, 'GEMINI_API_KEY missing', requestId);
-    updateProviderStatus('gemini_image', 'configuration_required', 'GEMINI_API_KEY is missing.');
-    const historyItem = recordGenerationHistory({
-      userId: actor.userId,
-      projectName: `${toolName}: ${String(prompt).slice(0, 32)}`,
-      projectType: 'image',
-      toolId,
-      toolName,
-      prompt: String(prompt),
-      status: 'refunded',
-      errorMessage: 'GEMINI_API_KEY is not configured.',
-      usedCredits: 0,
-    });
-    return res.status(503).json({
-      success: false,
-      status: 'configuration_required',
-      refunded: reservation.cost > 0,
-      creditsBalance: refundedBal,
-      historyItem,
-      error: 'AI Image API is not configured (GEMINI_API_KEY missing). Credits automatically refunded.',
-    });
+    if (inFlightRequests.has(idemKey)) {
+      return res.status(409).json({ success: false, error: 'Request with this ID is already in progress.' });
+    }
+    inFlightRequests.add(idemKey);
   }
 
   try {
-    let instruction = `${prompt}, high quality, studio lighting, ${style}`;
-    if (operation === 'bg_replace') {
-      instruction = `Keep the foreground subject crisp and intact, and seamlessly replace the background with: ${prompt}. Realistic shadows and edge lighting.`;
-    } else if (operation === 'object_removal') {
-      instruction = `Cleanly remove the specified object/element from this image and naturally inpaint the background: ${prompt}.`;
-    } else if (operation === 'photo_enhancer') {
-      instruction = `Enhance clarity, dynamic range, color balance, and fine detail while keeping the subject faithful: ${prompt}.`;
-    } else if (operation === 'upscaler') {
-      instruction = `Upscale and reconstruct crisp ultra-high-definition details without artifacts: ${prompt}.`;
-    } else if (operation === 'thumbnail_gen') {
-      instruction = `Create an eye-catching, high-contrast YouTube thumbnail visual with bold composition: ${prompt}.`;
-    } else if (operation === 'social_post') {
-      instruction = `Design a modern, clean social media promotional visual layout: ${prompt}.`;
-    }
-
-    const parts: any[] = [];
-    if (imageBase64) {
-      parts.push({
-        inlineData: {
-          mimeType: imageMimeType,
-          data: String(imageBase64).replace(/^data:[^;]+;base64,/, ''),
-        },
+    const reservation = await reserveActorCredits(actor, toolId, toolName, requestId);
+    if (!reservation.ok) {
+      return res.status(reservation.status).json({
+        success: false,
+        error: reservation.error,
+        creditsBalance: reservation.balanceAfter,
       });
     }
-    parts.push({ text: instruction });
 
-    const response = await withRetry(() =>
-      ai.models.generateContent({
-        model: 'gemini-3.1-flash-lite-image',
-        contents: { parts },
-        config: {
-          imageConfig: {
-            aspectRatio: aspectRatio as any,
-          },
-        },
-      })
-    );
-
-    let generatedDataUrl = '';
-    for (const part of response.candidates?.[0]?.content?.parts ?? []) {
-      if (part.inlineData?.data) {
-        const mime = part.inlineData.mimeType || 'image/png';
-        generatedDataUrl = `data:${mime};base64,${part.inlineData.data}`;
-        break;
-      }
+    if (!getGeminiClients()) {
+      const refundedBal = await refundActorCredits(
+        actor,
+        reservation.cost,
+        toolName,
+        'GEMINI_API_KEY missing',
+        requestId
+      );
+      updateProviderStatus('gemini_image', 'configuration_required', 'GEMINI_API_KEY is missing.');
+      recordProviderUsage({
+        userId: actor.userId,
+        providerId: 'gemini_image',
+        endpoint: '/api/ai/image',
+        unitsUsed: 0,
+        unitType: 'image',
+        estimatedCostUSD: 0,
+        vizoraCreditsCharged: 0,
+        status: 'refunded',
+        errorMessage: 'GEMINI_API_KEY missing',
+      });
+      const historyItem = recordGenerationHistory({
+        userId: actor.userId,
+        projectName: `${toolName}: ${cleanPrompt.slice(0, 32)}`,
+        projectType: 'image',
+        toolId,
+        toolName,
+        prompt: cleanPrompt,
+        status: 'refunded',
+        errorMessage: 'GEMINI_API_KEY is not configured.',
+        usedCredits: 0,
+      });
+      return res.status(503).json({
+        success: false,
+        status: 'configuration_required',
+        refunded: reservation.cost > 0,
+        creditsBalance: refundedBal,
+        historyItem,
+        error: 'AI Image API is not configured (GEMINI_API_KEY missing). Credits automatically refunded.',
+      });
     }
 
-    if (!generatedDataUrl) {
-      throw new Error('Image model did not return an image. Paid billing may be required for image generation.');
+    try {
+      const imgResult = await generateOrEditImage({
+        prompt: cleanPrompt,
+        aspectRatio,
+        style,
+        operation,
+        sourceImage: validatedImage,
+      });
+
+      updateProviderStatus('gemini_image', 'connected');
+      recordProviderUsage({
+        userId: actor.userId,
+        providerId: 'gemini_image',
+        endpoint: '/api/ai/image',
+        unitsUsed: 1,
+        unitType: 'image',
+        estimatedCostUSD: 0.03,
+        vizoraCreditsCharged: reservation.cost,
+        status: 'success',
+      });
+      const historyItem = recordGenerationHistory({
+        userId: actor.userId,
+        projectName: `${toolName}: ${cleanPrompt.slice(0, 32)}`,
+        projectType: 'image',
+        toolId,
+        toolName,
+        prompt: cleanPrompt,
+        previewUrl: imgResult.imageUrl,
+        outputText: `Synthesized ${imgResult.aspectRatio} ${style} image.`,
+        status: 'completed',
+        usedCredits: reservation.cost,
+      });
+
+      const payload = {
+        success: true,
+        imageUrl: imgResult.imageUrl,
+        aspectRatio: imgResult.aspectRatio,
+        bypassedCredits: reservation.bypassed,
+        creditsUsed: reservation.cost,
+        creditsBalance: actor.serverUser.aiCreditsBalance,
+        historyItem,
+      };
+      cacheIdempotencyResult(idemKey, 200, payload);
+      return res.json(payload);
+    } catch (err: any) {
+      console.error('Gemini image error:', err);
+      const errMsg = formatGeminiError(
+        err,
+        'Image generation failed or requires a billing-enabled GEMINI_API_KEY.'
+      );
+      const paidReq = isPaidKeyRequiredMessage(errMsg);
+      const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, errMsg, requestId);
+      updateProviderStatus('gemini_image', 'api_error', errMsg);
+      recordProviderUsage({
+        userId: actor.userId,
+        providerId: 'gemini_image',
+        endpoint: '/api/ai/image',
+        unitsUsed: 0,
+        unitType: 'image',
+        estimatedCostUSD: 0,
+        vizoraCreditsCharged: 0,
+        status: 'refunded',
+        errorMessage: errMsg,
+      });
+      const historyItem = recordGenerationHistory({
+        userId: actor.userId,
+        projectName: `${toolName}: ${cleanPrompt.slice(0, 32)}`,
+        projectType: 'image',
+        toolId,
+        toolName,
+        prompt: cleanPrompt,
+        status: 'refunded',
+        errorMessage: errMsg,
+        usedCredits: 0,
+      });
+
+      return res.status(502).json({
+        success: false,
+        status: paidReq ? 'billing_required' : 'api_error',
+        refunded: reservation.cost > 0,
+        creditsBalance: refundedBal,
+        historyItem,
+        error: `${errMsg}${reservation.cost > 0 ? ` (${reservation.cost} credits automatically refunded.)` : ''}`,
+      });
     }
-
-    updateProviderStatus('gemini_image', 'connected');
-    const historyItem = recordGenerationHistory({
-      userId: actor.userId,
-      projectName: `${toolName}: ${String(prompt).slice(0, 32)}`,
-      projectType: 'image',
-      toolId,
-      toolName,
-      prompt: String(prompt),
-      previewUrl: generatedDataUrl,
-      outputText: `Synthesized ${aspectRatio} ${style} image.`,
-      status: 'completed',
-      usedCredits: reservation.cost,
-    });
-
-    const payload = {
-      success: true,
-      imageUrl: generatedDataUrl,
-      bypassedCredits: reservation.bypassed,
-      creditsUsed: reservation.cost,
-      creditsBalance: actor.serverUser.aiCreditsBalance,
-      historyItem,
-    };
-    if (idemKey) processedIdempotencyResults.set(idemKey, { timestamp: Date.now(), statusCode: 200, payload });
-    return res.json(payload);
-  } catch (err: any) {
-    console.error('Gemini image error:', err);
-    const errMsg = err?.message || 'Image generation failed or requires a billing-enabled API key.';
-    const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, errMsg, requestId);
-    updateProviderStatus('gemini_image', 'api_error', errMsg);
-    const historyItem = recordGenerationHistory({
-      userId: actor.userId,
-      projectName: `${toolName}: ${String(prompt).slice(0, 32)}`,
-      projectType: 'image',
-      toolId,
-      toolName,
-      prompt: String(prompt),
-      status: 'refunded',
-      errorMessage: errMsg,
-      usedCredits: 0,
-    });
-
-    return res.status(502).json({
-      success: false,
-      status: 'api_error',
-      refunded: reservation.cost > 0,
-      creditsBalance: refundedBal,
-      historyItem,
-      error: `${errMsg}${reservation.cost > 0 ? ` (${reservation.cost} credits automatically refunded.)` : ''}`,
-    });
+  } finally {
+    if (idemKey) inFlightRequests.delete(idemKey);
   }
 });
 
 // ==========================================
-// AI Music Generation (Lyria Clip)
+// AI Music Generation (Lyria Clip on v1beta)
 // ==========================================
 app.post('/api/ai/music', async (req, res) => {
   const {
@@ -2189,167 +2358,152 @@ app.post('/api/ai/music', async (req, res) => {
     requestId,
   } = req.body || {};
 
-  if (!prompt || !String(prompt).trim()) {
+  if (typeof prompt !== 'string' || !prompt.trim()) {
     return res.status(400).json({ success: false, error: 'Music prompt is required.' });
+  }
+  const cleanPrompt = prompt.trim();
+  if (cleanPrompt.length > 2_000) {
+    return res.status(400).json({
+      success: false,
+      error: 'Music prompt exceeds maximum allowed length (2,000 characters).',
+    });
   }
 
   const actor = await resolveExecutionActor(req, { userId, userEmail, userName });
-  const idemKey = requestId ? `${actor.userId}:${requestId}` : '';
+  const idemKey = requestId ? `music:${actor.userId}:${requestId}` : '';
   if (idemKey) {
     const cached = processedIdempotencyResults.get(idemKey);
     if (cached) return res.status(cached.statusCode).json(cached.payload);
-  }
-
-  const reservation = await reserveActorCredits(actor, toolId, toolName, requestId);
-  if (!reservation.ok) {
-    return res.status(reservation.status).json({
-      success: false,
-      error: reservation.error,
-      creditsBalance: reservation.balanceAfter,
-    });
-  }
-
-  const ai = getAiClient();
-  if (!ai) {
-    const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, 'GEMINI_API_KEY missing', requestId);
-    updateProviderStatus('lyria_music', 'configuration_required', 'GEMINI_API_KEY is missing.');
-    recordProviderUsage({
-      userId: actor.userId,
-      providerId: 'lyria_music',
-      endpoint: '/api/ai/music',
-      unitsUsed: 0,
-      unitType: 'track',
-      estimatedCostUSD: 0,
-      vizoraCreditsCharged: 0,
-      status: 'refunded',
-      errorMessage: 'GEMINI_API_KEY missing',
-    });
-    return res.status(503).json({
-      success: false,
-      status: 'configuration_required',
-      refunded: reservation.cost > 0,
-      creditsBalance: refundedBal,
-      error: 'AI Music API is not configured (GEMINI_API_KEY missing in Secrets). Credits refunded.',
-    });
+    if (inFlightRequests.has(idemKey)) {
+      return res.status(409).json({ success: false, error: 'Request with this ID is already in progress.' });
+    }
+    inFlightRequests.add(idemKey);
   }
 
   try {
-    const fullPrompt = `Generate a 30-second ${mood} background music track: ${String(prompt).trim()}`;
-    const response = await ai.models.generateContentStream({
-      model: 'lyria-3-clip-preview',
-      contents: fullPrompt,
-    });
-
-    const audioChunks: Buffer[] = [];
-    let lyrics = '';
-    let mimeType = 'audio/mpeg';
-
-    for await (const chunk of response) {
-      const parts = chunk.candidates?.[0]?.content?.parts;
-      if (!parts) continue;
-      for (const part of parts) {
-        if (part.inlineData?.data) {
-          if (audioChunks.length === 0 && part.inlineData.mimeType) {
-            mimeType = part.inlineData.mimeType;
-          }
-          audioChunks.push(Buffer.from(part.inlineData.data, 'base64'));
-        }
-        if (part.text) {
-          lyrics += part.text;
-        }
-      }
+    const reservation = await reserveActorCredits(actor, toolId, toolName, requestId);
+    if (!reservation.ok) {
+      return res.status(reservation.status).json({
+        success: false,
+        error: reservation.error,
+        creditsBalance: reservation.balanceAfter,
+      });
     }
 
-    if (audioChunks.length === 0) {
-      throw new Error('Lyria model did not return audio data. A billing-enabled GEMINI_API_KEY is required.');
+    if (!getGeminiClients()) {
+      const refundedBal = await refundActorCredits(
+        actor,
+        reservation.cost,
+        toolName,
+        'GEMINI_API_KEY missing',
+        requestId
+      );
+      updateProviderStatus('lyria_music', 'configuration_required', 'GEMINI_API_KEY is missing.');
+      recordProviderUsage({
+        userId: actor.userId,
+        providerId: 'lyria_music',
+        endpoint: '/api/ai/music',
+        unitsUsed: 0,
+        unitType: 'track',
+        estimatedCostUSD: 0,
+        vizoraCreditsCharged: 0,
+        status: 'refunded',
+        errorMessage: 'GEMINI_API_KEY missing',
+      });
+      return res.status(503).json({
+        success: false,
+        status: 'configuration_required',
+        refunded: reservation.cost > 0,
+        creditsBalance: refundedBal,
+        error: 'AI Music API is not configured (GEMINI_API_KEY missing in Secrets). Credits refunded.',
+      });
     }
 
-    const audioBase64 = Buffer.concat(audioChunks).toString('base64');
-    const audioDataUrl = `data:${mimeType};base64,${audioBase64}`;
+    try {
+      const track = await generateMusicTrack({ prompt: cleanPrompt, mood });
 
-    updateProviderStatus('lyria_music', 'connected');
-    recordProviderUsage({
-      userId: actor.userId,
-      providerId: 'lyria_music',
-      endpoint: '/api/ai/music',
-      unitsUsed: 30,
-      unitType: 'seconds',
-      estimatedCostUSD: 0.04,
-      vizoraCreditsCharged: reservation.cost,
-      status: 'success',
-    });
+      updateProviderStatus('lyria_music', 'connected');
+      recordProviderUsage({
+        userId: actor.userId,
+        providerId: 'lyria_music',
+        endpoint: '/api/ai/music',
+        unitsUsed: 30,
+        unitType: 'seconds',
+        estimatedCostUSD: 0.04,
+        vizoraCreditsCharged: reservation.cost,
+        status: 'success',
+      });
 
-    const historyItem = recordGenerationHistory({
-      userId: actor.userId,
-      projectName: `AI Music: ${String(prompt).slice(0, 32)}`,
-      projectType: 'audio',
-      toolId,
-      toolName,
-      prompt: fullPrompt,
-      previewUrl: audioDataUrl,
-      outputText: lyrics || `Generated ${mood} music track via Lyria.`,
-      status: 'completed',
-      usedCredits: reservation.cost,
-    });
+      const historyItem = recordGenerationHistory({
+        userId: actor.userId,
+        projectName: `AI Music: ${cleanPrompt.slice(0, 32)}`,
+        projectType: 'audio',
+        toolId,
+        toolName,
+        prompt: cleanPrompt,
+        previewUrl: track.audioDataUrl,
+        outputText: track.lyrics || `Generated ${mood} music track via Lyria.`,
+        status: 'completed',
+        usedCredits: reservation.cost,
+      });
 
-    const payload = {
-      success: true,
-      audioDataUrl,
-      lyrics,
-      bypassedCredits: reservation.bypassed,
-      creditsUsed: reservation.cost,
-      creditsBalance: actor.serverUser.aiCreditsBalance,
-      historyItem,
-    };
-    if (idemKey) processedIdempotencyResults.set(idemKey, { timestamp: Date.now(), statusCode: 200, payload });
-    return res.json(payload);
-  } catch (err: any) {
-    console.error('Lyria music error:', err);
-    const errMsg = err?.message || 'AI music generation failed.';
-    const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, errMsg, requestId);
-    updateProviderStatus('lyria_music', 'api_error', errMsg);
-    recordProviderUsage({
-      userId: actor.userId,
-      providerId: 'lyria_music',
-      endpoint: '/api/ai/music',
-      unitsUsed: 0,
-      unitType: 'track',
-      estimatedCostUSD: 0,
-      vizoraCreditsCharged: 0,
-      status: 'refunded',
-      errorMessage: errMsg,
-    });
-    return res.status(502).json({
-      success: false,
-      status: 'api_error',
-      refunded: reservation.cost > 0,
-      creditsBalance: refundedBal,
-      error: `${errMsg}${reservation.cost > 0 ? ` (${reservation.cost} credits automatically refunded.)` : ''}`,
-    });
+      const payload = {
+        success: true,
+        audioDataUrl: track.audioDataUrl,
+        mimeType: track.mimeType,
+        lyrics: track.lyrics,
+        bypassedCredits: reservation.bypassed,
+        creditsUsed: reservation.cost,
+        creditsBalance: actor.serverUser.aiCreditsBalance,
+        historyItem,
+      };
+      cacheIdempotencyResult(idemKey, 200, payload);
+      return res.json(payload);
+    } catch (err: any) {
+      console.error('Lyria music error:', err);
+      const errMsg = formatGeminiError(err, 'AI music generation failed.');
+      const paidReq = isPaidKeyRequiredMessage(errMsg);
+      const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, errMsg, requestId);
+      updateProviderStatus('lyria_music', 'api_error', errMsg);
+      recordProviderUsage({
+        userId: actor.userId,
+        providerId: 'lyria_music',
+        endpoint: '/api/ai/music',
+        unitsUsed: 0,
+        unitType: 'track',
+        estimatedCostUSD: 0,
+        vizoraCreditsCharged: 0,
+        status: 'refunded',
+        errorMessage: errMsg,
+      });
+      const historyItem = recordGenerationHistory({
+        userId: actor.userId,
+        projectName: `AI Music: ${cleanPrompt.slice(0, 32)}`,
+        projectType: 'audio',
+        toolId,
+        toolName,
+        prompt: cleanPrompt,
+        status: 'refunded',
+        errorMessage: errMsg,
+        usedCredits: 0,
+      });
+      return res.status(502).json({
+        success: false,
+        status: paidReq ? 'billing_required' : 'api_error',
+        refunded: reservation.cost > 0,
+        creditsBalance: refundedBal,
+        historyItem,
+        error: `${errMsg}${reservation.cost > 0 ? ` (${reservation.cost} credits automatically refunded.)` : ''}`,
+      });
+    }
+  } finally {
+    if (idemKey) inFlightRequests.delete(idemKey);
   }
 });
 
 // ==========================================
-// AI Video Generation (Async Background Omni Flash + Job Polling)
+// AI Video Generation (Async Background Omni Flash on v1beta + Job Polling)
 // ==========================================
-function extractVideoUrlFromInteraction(interaction: any): string | null {
-  const videoPart = interaction?.output_video;
-  if (videoPart?.data) {
-    return `data:${videoPart.mime_type || 'video/mp4'};base64,${videoPart.data}`;
-  }
-  if (videoPart?.uri) {
-    return String(videoPart.uri);
-  }
-  if (Array.isArray(interaction?.outputs)) {
-    for (const out of interaction.outputs) {
-      if (out?.type === 'video' && (out?.data || out?.uri)) {
-        return out.data ? `data:${out.mime_type || 'video/mp4'};base64,${out.data}` : String(out.uri);
-      }
-    }
-  }
-  return null;
-}
-
 app.post('/api/ai/video', async (req, res) => {
   const {
     prompt,
@@ -2366,159 +2520,178 @@ app.post('/api/ai/video', async (req, res) => {
     requestId,
   } = req.body || {};
 
-  if (!prompt || !String(prompt).trim()) {
+  if (typeof prompt !== 'string' || !prompt.trim()) {
     return res.status(400).json({ success: false, error: 'Video prompt is required.' });
   }
+  const cleanPrompt = prompt.trim();
+  if (cleanPrompt.length > 4_000) {
+    return res.status(400).json({
+      success: false,
+      error: 'Video prompt exceeds maximum allowed length (4,000 characters).',
+    });
+  }
 
+  let validatedImage: { data: string; mimeType: string } | undefined;
+  if (typeof imageBase64 === 'string' && imageBase64.trim()) {
+    const imgCheck = parseValidatedMediaInput(imageBase64, imageMimeType, 'image', 15 * 1024 * 1024);
+    if (!imgCheck.ok) {
+      return res.status(400).json({ success: false, error: imgCheck.error });
+    }
+    validatedImage = { data: imgCheck.data, mimeType: imgCheck.mimeType };
+  }
+
+  const normalizedParams = normalizeVideoParams({ aspectRatio, duration, resolution });
   const actor = await resolveExecutionActor(req, { userId, userEmail, userName });
-  const idemKey = requestId ? `${actor.userId}:${requestId}` : '';
+  const idemKey = requestId ? `video:${actor.userId}:${requestId}` : '';
   if (idemKey) {
     const cached = processedIdempotencyResults.get(idemKey);
     if (cached) return res.status(cached.statusCode).json(cached.payload);
-  }
-
-  const reservation = await reserveActorCredits(actor, toolId, toolName, requestId);
-  if (!reservation.ok) {
-    return res.status(reservation.status).json({
-      success: false,
-      error: reservation.error,
-      creditsBalance: reservation.balanceAfter,
-    });
-  }
-
-  const ai = getAiClient();
-  if (!ai) {
-    const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, 'GEMINI_API_KEY missing', requestId);
-    updateProviderStatus('gemini_video', 'configuration_required', 'GEMINI_API_KEY is missing.');
-    return res.status(503).json({
-      success: false,
-      status: 'configuration_required',
-      refunded: reservation.cost > 0,
-      creditsBalance: refundedBal,
-      error: 'AI Video API is not configured (GEMINI_API_KEY missing in Secrets). Credits refunded.',
-    });
+    if (inFlightRequests.has(idemKey)) {
+      return res.status(409).json({ success: false, error: 'Request with this ID is already in progress.' });
+    }
+    inFlightRequests.add(idemKey);
   }
 
   try {
-    const inputPayload: any = imageBase64
-      ? [
-          {
-            type: 'image',
-            mime_type: imageMimeType,
-            data: String(imageBase64).replace(/^data:[^;]+;base64,/, ''),
-          },
-          { type: 'text', text: String(prompt).trim() },
-        ]
-      : String(prompt).trim();
+    const reservation = await reserveActorCredits(actor, toolId, toolName, requestId);
+    if (!reservation.ok) {
+      return res.status(reservation.status).json({
+        success: false,
+        error: reservation.error,
+        creditsBalance: reservation.balanceAfter,
+      });
+    }
 
-    const interaction: any = await ai.interactions.create(
-      {
-        model: 'gemini-omni-1.2-flash',
-        input: inputPayload,
-        background: true,
-        store: true,
-        response_format: {
-          type: 'video',
-          aspect_ratio: aspectRatio === '9:16' ? '9:16' : '16:9',
-          duration: String(duration || '5s'),
-          resolution: String(resolution || '720p'),
-        },
-      } as any,
-      { timeout: 45000 }
-    );
+    if (!getGeminiClients()) {
+      const refundedBal = await refundActorCredits(
+        actor,
+        reservation.cost,
+        toolName,
+        'GEMINI_API_KEY missing',
+        requestId
+      );
+      updateProviderStatus('gemini_video', 'configuration_required', 'GEMINI_API_KEY is missing.');
+      return res.status(503).json({
+        success: false,
+        status: 'configuration_required',
+        refunded: reservation.cost > 0,
+        creditsBalance: refundedBal,
+        error: 'AI Video API is not configured (GEMINI_API_KEY missing in Secrets). Credits refunded.',
+      });
+    }
 
-    const immediateVideoUrl = extractVideoUrlFromInteraction(interaction);
-    const jobId = String(interaction?.id || `vid_${Date.now()}`);
+    try {
+      const jobCreated = await createVideoGenerationJob({
+        prompt: cleanPrompt,
+        aspectRatio: normalizedParams.aspectRatio,
+        duration: normalizedParams.duration,
+        resolution: normalizedParams.resolution,
+        sourceImage: validatedImage,
+      });
 
-    if (immediateVideoUrl) {
-      updateProviderStatus('gemini_video', 'connected');
+      if (jobCreated.videoUrl) {
+        updateProviderStatus('gemini_video', 'connected');
+        recordProviderUsage({
+          userId: actor.userId,
+          providerId: 'gemini_video',
+          endpoint: '/api/ai/video',
+          unitsUsed: 1,
+          unitType: 'clip',
+          estimatedCostUSD: 0.25,
+          vizoraCreditsCharged: reservation.cost,
+          status: 'success',
+        });
+
+        const historyItem = recordGenerationHistory({
+          userId: actor.userId,
+          projectName: `AI Video: ${cleanPrompt.slice(0, 32)}`,
+          projectType: 'video',
+          toolId,
+          toolName,
+          prompt: cleanPrompt,
+          outputText: `Generated ${jobCreated.aspectRatio} ${jobCreated.resolution} AI video clip.`,
+          status: 'completed',
+          usedCredits: reservation.cost,
+        });
+
+        const payload = {
+          success: true,
+          status: 'completed',
+          jobId: jobCreated.jobId,
+          videoUrl: jobCreated.videoUrl,
+          bypassedCredits: reservation.bypassed,
+          creditsUsed: reservation.cost,
+          creditsBalance: actor.serverUser.aiCreditsBalance,
+          historyItem,
+        };
+        cacheIdempotencyResult(idemKey, 200, payload);
+        return res.json(payload);
+      }
+
+      serverState.aiVideoJobs[jobCreated.jobId] = {
+        jobId: jobCreated.jobId,
+        interactionId: jobCreated.jobId,
+        userId: actor.userId,
+        isAdmin: actor.isAdmin,
+        toolId,
+        toolName,
+        cost: reservation.cost,
+        prompt: cleanPrompt,
+        aspectRatio: jobCreated.aspectRatio,
+        resolution: jobCreated.resolution,
+        requestId,
+        status: 'processing',
+        createdAt: new Date().toISOString(),
+      };
+      persistServerState();
+
+      return res.json({
+        success: true,
+        status: 'processing',
+        jobId: jobCreated.jobId,
+        bypassedCredits: reservation.bypassed,
+        creditsUsed: reservation.cost,
+        creditsBalance: actor.serverUser.aiCreditsBalance,
+      });
+    } catch (err: any) {
+      console.error('Gemini Omni Video error:', err);
+      const errMsg = formatGeminiError(err, 'AI video generation failed.');
+      const paidReq = isPaidKeyRequiredMessage(errMsg);
+      const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, errMsg, requestId);
+      updateProviderStatus('gemini_video', 'api_error', errMsg);
       recordProviderUsage({
         userId: actor.userId,
         providerId: 'gemini_video',
         endpoint: '/api/ai/video',
-        unitsUsed: 1,
+        unitsUsed: 0,
         unitType: 'clip',
-        estimatedCostUSD: 0.25,
-        vizoraCreditsCharged: reservation.cost,
-        status: 'success',
+        estimatedCostUSD: 0,
+        vizoraCreditsCharged: 0,
+        status: 'refunded',
+        errorMessage: errMsg,
       });
-
       const historyItem = recordGenerationHistory({
         userId: actor.userId,
-        projectName: `AI Video: ${String(prompt).slice(0, 32)}`,
+        projectName: `AI Video: ${cleanPrompt.slice(0, 32)}`,
         projectType: 'video',
         toolId,
         toolName,
-        prompt: String(prompt),
-        previewUrl: immediateVideoUrl.startsWith('data:') ? undefined : immediateVideoUrl,
-        outputText: `Generated ${aspectRatio} ${resolution} AI video clip.`,
-        status: 'completed',
-        usedCredits: reservation.cost,
+        prompt: cleanPrompt,
+        status: 'refunded',
+        errorMessage: errMsg,
+        usedCredits: 0,
       });
-
-      const payload = {
-        success: true,
-        status: 'completed',
-        jobId,
-        videoUrl: immediateVideoUrl,
-        bypassedCredits: reservation.bypassed,
-        creditsUsed: reservation.cost,
-        creditsBalance: actor.serverUser.aiCreditsBalance,
+      return res.status(502).json({
+        success: false,
+        status: paidReq ? 'billing_required' : 'api_error',
+        refunded: reservation.cost > 0,
+        creditsBalance: refundedBal,
         historyItem,
-      };
-      if (idemKey) processedIdempotencyResults.set(idemKey, { timestamp: Date.now(), statusCode: 200, payload });
-      return res.json(payload);
+        error: `${errMsg}${reservation.cost > 0 ? ` (${reservation.cost} credits automatically refunded.)` : ''}`,
+      });
     }
-
-    // Store async background job metadata for polling via GET /api/ai/jobs/:jobId
-    serverState.aiVideoJobs[jobId] = {
-      jobId,
-      interactionId: jobId,
-      userId: actor.userId,
-      isAdmin: actor.isAdmin,
-      toolId,
-      toolName,
-      cost: reservation.cost,
-      prompt: String(prompt),
-      aspectRatio: String(aspectRatio),
-      resolution: String(resolution),
-      requestId,
-      status: 'processing',
-      createdAt: new Date().toISOString(),
-    };
-    persistServerState();
-
-    return res.json({
-      success: true,
-      status: 'processing',
-      jobId,
-      bypassedCredits: reservation.bypassed,
-      creditsUsed: reservation.cost,
-      creditsBalance: actor.serverUser.aiCreditsBalance,
-    });
-  } catch (err: any) {
-    console.error('Gemini Omni Video error:', err);
-    const errMsg = err?.message || 'AI video generation failed.';
-    const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, errMsg, requestId);
-    updateProviderStatus('gemini_video', 'api_error', errMsg);
-    recordProviderUsage({
-      userId: actor.userId,
-      providerId: 'gemini_video',
-      endpoint: '/api/ai/video',
-      unitsUsed: 0,
-      unitType: 'clip',
-      estimatedCostUSD: 0,
-      vizoraCreditsCharged: 0,
-      status: 'refunded',
-      errorMessage: errMsg,
-    });
-    return res.status(502).json({
-      success: false,
-      status: 'api_error',
-      refunded: reservation.cost > 0,
-      creditsBalance: refundedBal,
-      error: `${errMsg}${reservation.cost > 0 ? ` (${reservation.cost} credits automatically refunded.)` : ''}`,
-    });
+  } finally {
+    if (idemKey) inFlightRequests.delete(idemKey);
   }
 });
 
@@ -2529,945 +2702,158 @@ app.get('/api/ai/jobs/:jobId', async (req, res) => {
   }
 
   const job = serverState.aiVideoJobs[jobId];
+  const supa = getSupabaseAdmin();
+  if (job && supa && UUID_REGEX.test(job.userId)) {
+    const authHeader = req.headers.authorization || '';
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const adminSess = bearer ? adminSessions.get(bearer) : undefined;
+    if (!adminSess || adminSess.expiresAt < Date.now()) {
+      const jwtUser = await verifyCustomerJwtIfPresent(req);
+      if (!jwtUser || jwtUser.id !== job.userId) {
+        return res.status(403).json({ success: false, error: 'Unauthorized to poll this video job.' });
+      }
+    }
+  }
+
   if (job?.status === 'completed' && job.videoUrl) {
-    const actor = await resolveExecutionActor(req, { userId: job.userId });
+    const userRec = ensureUserRecord(job.userId);
     return res.json({
       success: true,
       status: 'completed',
       jobId,
       videoUrl: job.videoUrl,
-      creditsBalance: actor.serverUser.aiCreditsBalance,
+      creditsBalance: userRec.aiCreditsBalance,
     });
   }
   if (job?.status === 'failed') {
-    const actor = await resolveExecutionActor(req, { userId: job.userId });
+    const userRec = ensureUserRecord(job.userId);
     return res.json({
       success: true,
       status: 'failed',
       jobId,
       refunded: job.cost > 0,
-      creditsBalance: actor.serverUser.aiCreditsBalance,
+      creditsBalance: userRec.aiCreditsBalance,
       error: job.errorMessage || 'Video generation failed.',
     });
   }
 
-  const ai = getAiClient();
-  if (!ai) {
+  if (!getGeminiClients()) {
     return res.status(503).json({ success: false, error: 'GEMINI_API_KEY is not configured.' });
   }
 
-  try {
-    const interaction: any = await (ai.interactions as any).get(jobId);
-    const rawStatus = String(interaction?.status || '').toLowerCase();
-    const videoUrl = extractVideoUrlFromInteraction(interaction);
-
-    if (videoUrl || rawStatus === 'completed') {
-      if (!videoUrl) {
-        throw new Error('Completed video interaction contained no video stream.');
-      }
-      updateProviderStatus('gemini_video', 'connected');
-      if (job) {
-        job.status = 'completed';
-        job.videoUrl = videoUrl;
-        recordProviderUsage({
-          userId: job.userId,
-          providerId: 'gemini_video',
-          endpoint: '/api/ai/video',
-          unitsUsed: 1,
-          unitType: 'clip',
-          estimatedCostUSD: 0.25,
-          vizoraCreditsCharged: job.cost,
-          status: 'success',
-        });
-        const historyItem = recordGenerationHistory({
-          userId: job.userId,
-          projectName: `AI Video: ${job.prompt.slice(0, 32)}`,
-          projectType: 'video',
-          toolId: job.toolId,
-          toolName: job.toolName,
-          prompt: job.prompt,
-          previewUrl: videoUrl.startsWith('data:') ? undefined : videoUrl,
-          outputText: `Generated ${job.aspectRatio} ${job.resolution} AI video clip.`,
-          status: 'completed',
-          usedCredits: job.cost,
-        });
-        persistServerState();
-        const actor = await resolveExecutionActor(req, { userId: job.userId });
-        return res.json({
-          success: true,
-          status: 'completed',
-          jobId,
-          videoUrl,
-          creditsBalance: actor.serverUser.aiCreditsBalance,
-          historyItem,
-        });
-      }
-      return res.json({ success: true, status: 'completed', jobId, videoUrl });
-    }
-
-    if (rawStatus === 'failed' || rawStatus === 'cancelled') {
-      const errMsg = interaction?.error?.message || 'AI video job failed.';
-      let refundedBal: number | undefined;
-      if (job) {
-        job.status = 'failed';
-        job.errorMessage = errMsg;
-        const actor = await resolveExecutionActor(req, { userId: job.userId });
-        if (job.isAdmin) actor.isAdmin = true;
-        refundedBal = await refundActorCredits(actor, job.cost, job.toolName, errMsg, job.requestId);
-        recordGenerationHistory({
-          userId: job.userId,
-          projectName: `AI Video: ${job.prompt.slice(0, 32)}`,
-          projectType: 'video',
-          toolId: job.toolId,
-          toolName: job.toolName,
-          prompt: job.prompt,
-          status: 'refunded',
-          errorMessage: errMsg,
-          usedCredits: 0,
-        });
-        persistServerState();
-      }
-      return res.json({
-        success: true,
-        status: 'failed',
-        jobId,
-        refunded: Boolean(job && job.cost > 0),
-        creditsBalance: refundedBal,
-        error: `${errMsg}${job && job.cost > 0 ? ` (${job.cost} credits automatically refunded.)` : ''}`,
-      });
-    }
-
-    return res.json({ success: true, status: 'processing', jobId });
-  } catch (err: any) {
-    return res.status(502).json({
-      success: false,
-      error: err?.message || 'Failed to poll AI video job.',
-    });
-  }
-});
-
-// ==========================================
-// Central AI Creative Assistant Campaign Planner
-// ==========================================
-app.post('/api/assistant/plan', async (req, res) => {
-  const { goal, brandName = '', language = 'English & Hindi' } = req.body || {};
-  if (!goal || !String(goal).trim()) {
-    return res.status(400).json({ success: false, error: 'Campaign goal or creative brief is required.' });
-  }
-
-  const ai = getAiClient();
-  if (!ai) {
-    return res.status(503).json({
-      success: false,
-      status: 'configuration_required',
-      error: 'GEMINI_API_KEY is not configured in Secrets. Configure it to generate AI campaign blueprints.',
-    });
-  }
-
-  try {
-    const response = await withRetry(() =>
-      ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: `Create a practical multimedia production blueprint for: "${String(goal).trim()}". Brand: "${brandName || 'Vizora Client'}". Preferred language: ${language}. Return strict JSON with fields: campaignTitle, badgeText, headline, subheadline, ctaText, adCopy, hashtags (array of 8 strings), imagePrompt (detailed commercial photo prompt), voiceoverScript (15-20 second spoken script matching ${language}), musicMood, aspectRatio ('9:16' or '1:1' or '16:9'), colorBg (hex), colorAccent (hex).`,
-        config: {
-          responseMimeType: 'application/json',
-        },
-      })
-    );
-
-    const parsed = JSON.parse(response.text || '{}');
-    updateProviderStatus('gemini_text', 'connected');
-    return res.json({ success: true, plan: parsed });
-  } catch (err: any) {
-    console.error('Assistant planner error:', err);
-    return res.status(502).json({
-      success: false,
-      error: err?.message || 'Failed to plan creative workflow.',
-    });
-  }
-});
-
-// ==========================================
-// Gemini Multi-Speaker Dialogue Synthesis (Replaces ElevenLabs Audio Suite)
-// ==========================================
-app.post('/api/ai/dialogue', async (req, res) => {
-  const {
-    turns,
-    language = 'English',
-    toolId = 'ai_dialogue_gen',
-    toolName = 'AI Multi-Speaker Dialogue (Gemini)',
-    userId = 'usr_guest',
-    userEmail,
-    userName,
-    requestId,
-  } = req.body || {};
-
-  if (!Array.isArray(turns) || turns.length === 0) {
-    return res.status(400).json({ success: false, error: 'Dialogue turns array is required.' });
-  }
-
-  const cleanTurns = turns
-    .map((t: any) => ({
-      speaker: String(t?.speaker || 'Speaker').trim(),
-      voice: String(t?.voice || t?.voiceId || 'Kore').trim(),
-      text: String(t?.text || '').trim(),
-    }))
-    .filter((t) => t.text.length > 0);
-
-  if (cleanTurns.length === 0) {
-    return res.status(400).json({ success: false, error: 'At least one dialogue line with text is required.' });
-  }
-
-  const actor = await resolveExecutionActor(req, { userId, userEmail, userName });
-  const idemKey = requestId ? `${actor.userId}:${requestId}` : '';
-  if (idemKey) {
-    const cached = processedIdempotencyResults.get(idemKey);
-    if (cached) return res.status(cached.statusCode).json(cached.payload);
-  }
-
-  const reservation = await reserveActorCredits(actor, toolId, toolName, requestId);
-  if (!reservation.ok) {
-    return res.status(reservation.status).json({
-      success: false,
-      error: reservation.error,
-      creditsBalance: reservation.balanceAfter,
-    });
-  }
-
-  const ai = getAiClient();
-  if (!ai) {
-    const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, 'GEMINI_API_KEY missing', requestId);
-    updateProviderStatus('gemini_tts', 'configuration_required', 'GEMINI_API_KEY is missing.');
-    return res.status(503).json({
-      success: false,
-      status: 'configuration_required',
-      refunded: reservation.cost > 0,
-      creditsBalance: refundedBal,
-      error: 'Gemini Speech API is not configured (GEMINI_API_KEY missing). Credits refunded.',
-    });
-  }
-
-  try {
-    const speakerVoiceMap = new Map<string, string>();
-    for (const turn of cleanTurns) {
-      if (!speakerVoiceMap.has(turn.speaker)) {
-        speakerVoiceMap.set(turn.speaker, turn.voice || 'Kore');
-      }
-    }
-    const uniqueSpeakers = Array.from(speakerVoiceMap.entries()).slice(0, 2);
-    const scriptBody = cleanTurns.map((t) => `${t.speaker}: ${t.text}`).join('\n');
-
-    let base64Audio: string | undefined;
-    if (uniqueSpeakers.length >= 2) {
-      const response = await withRetry(() =>
-        ai.models.generateContent({
-          model: 'gemini-3.8-flash-tts',
-          contents: `TTS the following ${language} conversation naturally:\n${scriptBody}`,
-          config: {
-            responseModalities: ['AUDIO'],
-            speechConfig: {
-              multiSpeakerVoiceConfig: {
-                speakerVoiceConfigs: uniqueSpeakers.map(([speaker, voiceName]) => ({
-                  speaker,
-                  voiceConfig: { prebuiltVoiceConfig: { voiceName } },
-                })),
-              },
-            },
-          },
-        })
-      );
-      base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-    } else {
-      const response = await withRetry(() =>
-        ai.models.generateContent({
-          model: 'gemini-3.8-flash-lite-tts',
-          contents: scriptBody,
-          config: {
-            responseModalities: ['AUDIO'],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: { voiceName: uniqueSpeakers[0]?.[1] || 'Kore' },
-              },
-            },
-          },
-        })
-      );
-      base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-    }
-
-    if (!base64Audio) {
-      throw new Error('Gemini Dialogue TTS did not return audio waveform data.');
-    }
-
-    const audioDataUrl = `data:audio/wav;base64,${base64Audio}`;
-    updateProviderStatus('gemini_tts', 'connected');
-    recordProviderUsage({
-      userId: actor.userId,
-      providerId: 'gemini_tts',
-      endpoint: '/api/ai/dialogue',
-      unitsUsed: scriptBody.length,
-      unitType: 'chars',
-      estimatedCostUSD: Number(((scriptBody.length / 1000) * 0.015).toFixed(4)),
-      vizoraCreditsCharged: reservation.cost,
-      status: 'success',
-    });
-
-    const historyItem = recordGenerationHistory({
-      userId: actor.userId,
-      projectName: `Multi-Speaker Dialogue (${cleanTurns.length} lines)`,
-      projectType: 'audio',
-      toolId,
-      toolName,
-      prompt: scriptBody,
-      previewUrl: audioDataUrl,
-      outputText: `${cleanTurns.length} dialogue lines synthesized via Gemini Speech.`,
-      status: 'completed',
-      usedCredits: reservation.cost,
-    });
-
-    const payload = {
-      success: true,
-      audioDataUrl,
-      bypassedCredits: reservation.bypassed,
-      creditsUsed: reservation.cost,
-      creditsBalance: actor.serverUser.aiCreditsBalance,
-      historyItem,
-    };
-    if (idemKey) processedIdempotencyResults.set(idemKey, { timestamp: Date.now(), statusCode: 200, payload });
-    return res.json(payload);
-  } catch (err: any) {
-    const errMsg = err?.message || 'Multi-speaker synthesis failed.';
-    const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, errMsg, requestId);
-    updateProviderStatus('gemini_tts', 'api_error', errMsg);
-    return res.status(502).json({
-      success: false,
-      refunded: reservation.cost > 0,
-      creditsBalance: refundedBal,
-      error: `${errMsg}${reservation.cost > 0 ? ` (${reservation.cost} credits automatically refunded.)` : ''}`,
-    });
-  }
-});
-
-// ==========================================
-// VIZORA AI AUDIO STUDIO (ElevenLabs TTS + Gemini Ad Script Writer)
-// ==========================================
-const AUDIO_STUDIO_MODELS: Record<
-  string,
-  {
-    id: string;
-    name: string;
-    description: string;
-    supportsSpeed: boolean;
-    supportsStability: boolean;
-    supportsSimilarityBoost: boolean;
-    supportsStyle: boolean;
-    supportsSpeakerBoost: boolean;
-  }
-> = {
-  eleven_multilingual_v2: {
-    id: 'eleven_multilingual_v2',
-    name: 'Eleven Multilingual v2',
-    description: 'Best expressive quality for Hindi, Hinglish & English voiceovers',
-    supportsSpeed: true,
-    supportsStability: true,
-    supportsSimilarityBoost: true,
-    supportsStyle: true,
-    supportsSpeakerBoost: true,
-  },
-  eleven_flash_v2_5: {
-    id: 'eleven_flash_v2_5',
-    name: 'Eleven Flash v2.5',
-    description: 'Ultra-low latency multilingual speech generation',
-    supportsSpeed: true,
-    supportsStability: true,
-    supportsSimilarityBoost: true,
-    supportsStyle: false,
-    supportsSpeakerBoost: false,
-  },
-  eleven_turbo_v2_5: {
-    id: 'eleven_turbo_v2_5',
-    name: 'Eleven Turbo v2.5',
-    description: 'Balanced latency & studio crispness for commercial spots',
-    supportsSpeed: true,
-    supportsStability: true,
-    supportsSimilarityBoost: true,
-    supportsStyle: false,
-    supportsSpeakerBoost: true,
-  },
-};
-
-const CURATED_ELEVENLABS_VOICES: Array<{
-  voiceId: string;
-  name: string;
-  gender: 'female' | 'male';
-  accent: string;
-  languages: Array<'Hindi' | 'English' | 'Hinglish'>;
-  category: string;
-  description: string;
-}> = [
-  {
-    voiceId: 'EXAVITQu4vr4xnSDxMaL',
-    name: 'Sarah',
-    gender: 'female',
-    accent: 'Warm Studio Neutral',
-    languages: ['Hindi', 'Hinglish', 'English'],
-    category: 'Narration & Commercial',
-    description: 'Confident, polished female presenter ideal for brand ads & explainers',
-  },
-  {
-    voiceId: '21m00Tcm4TlvDq8ikWAM',
-    name: 'Rachel',
-    gender: 'female',
-    accent: 'Crisp Editorial',
-    languages: ['English', 'Hinglish', 'Hindi'],
-    category: 'Storytelling & Tutorials',
-    description: 'Calm, articulate female voice for product walkthroughs & narration',
-  },
-  {
-    voiceId: 'FGY2WhTYpPnrIDTdsKH5',
-    name: 'Laura',
-    gender: 'female',
-    accent: 'Upbeat Social',
-    languages: ['Hinglish', 'English', 'Hindi'],
-    category: 'Reels & Social Ads',
-    description: 'Energetic, friendly tone built for short-form reels and promo hooks',
-  },
-  {
-    voiceId: 'XB0fDUnXU5powFXDhCwa',
-    name: 'Charlotte',
-    gender: 'female',
-    accent: 'Expressive Cinematic',
-    languages: ['English', 'Hindi', 'Hinglish'],
-    category: 'Luxury & Brand Films',
-    description: 'Rich, warm expressive delivery for high-retention storytelling',
-  },
-  {
-    voiceId: 'pNInz6obpgDQGcFmaJgB',
-    name: 'Adam',
-    gender: 'male',
-    accent: 'Deep Broadcast',
-    languages: ['Hindi', 'Hinglish', 'English'],
-    category: 'Commercial & Trailers',
-    description: 'Authoritative deep male voice for bold product launches & trailers',
-  },
-  {
-    voiceId: 'TX3LPaxmHKxFdv7VOQHJ',
-    name: 'Liam',
-    gender: 'male',
-    accent: 'Modern Conversational',
-    languages: ['Hinglish', 'English', 'Hindi'],
-    category: 'Tech & SaaS Ads',
-    description: 'Approachable, crisp young male voice for SaaS demos & D2C ads',
-  },
-  {
-    voiceId: 'CwhRBWXzGAHq8TQ4Fs17',
-    name: 'Roger',
-    gender: 'male',
-    accent: 'Confident Executive',
-    languages: ['English', 'Hinglish', 'Hindi'],
-    category: 'Corporate & Explainer',
-    description: 'Smooth persuasive baritone suited for business & finance promos',
-  },
-  {
-    voiceId: 'nPczCjzI2devNBz1zQrb',
-    name: 'Brian',
-    gender: 'male',
-    accent: 'Warm Documentary',
-    languages: ['Hindi', 'English', 'Hinglish'],
-    category: 'Audiobooks & Docs',
-    description: 'Grounded, reassuring narrator cadence with clear Hindi & English diction',
-  },
-];
-
-app.get('/api/ai-audio-studio/voices', async (_req, res) => {
-  const elevenKey = (process.env.ELEVENLABS_API_KEY || '').trim();
-  const elevenLabsConfigured = elevenKey.length > 10;
-  const supabaseConfigured = Boolean(getSupabaseAdmin());
-  const geminiConfigured = hasConfiguredGeminiKey();
-
-  let voices = [...CURATED_ELEVENLABS_VOICES];
-  if (elevenLabsConfigured) {
-    try {
-      const upstream = await fetch('https://api.elevenlabs.io/v1/voices', {
-        headers: { 'xi-api-key': elevenKey },
-      });
-      if (upstream.ok) {
-        const payload: any = await upstream.json();
-        const remoteVoices: any[] = Array.isArray(payload?.voices) ? payload.voices : [];
-        const existingIds = new Set(voices.map((v) => v.voiceId));
-        for (const rv of remoteVoices) {
-          if (!rv?.voice_id || existingIds.has(rv.voice_id)) continue;
-          const rawGender = String(rv?.labels?.gender || '').toLowerCase();
-          const gender: 'female' | 'male' = rawGender === 'male' ? 'male' : 'female';
-          voices.push({
-            voiceId: String(rv.voice_id),
-            name: String(rv.name || 'ElevenLabs Voice'),
-            gender,
-            accent: String(rv?.labels?.accent || 'Multilingual'),
-            languages: ['Hindi', 'Hinglish', 'English'],
-            category: String(rv?.category || 'ElevenLabs Library'),
-            description: String(rv?.labels?.description || rv?.description || 'Live ElevenLabs voice'),
-          });
-        }
-      }
-    } catch (err) {
-      console.warn('ElevenLabs voice list fetch fallback:', err);
-    }
-  }
-
-  return res.json({
-    success: true,
-    elevenLabsConfigured,
-    supabaseConfigured,
-    geminiConfigured,
-    voices,
-    models: Object.values(AUDIO_STUDIO_MODELS),
-  });
-});
-
-app.post('/api/ai-audio-studio/tts', async (req, res) => {
-  const {
-    text,
-    voiceId = 'EXAVITQu4vr4xnSDxMaL',
-    voiceName = 'Sarah',
-    voiceGender = 'female',
-    language = 'English',
-    modelId = 'eleven_multilingual_v2',
-    voiceSettings = {},
-    requestId,
-    userId = 'usr_guest',
-    userEmail,
-    userName,
-  } = req.body || {};
-
-  const cleanText = String(text || '').trim();
-  if (!cleanText) {
-    return res.status(400).json({ success: false, error: 'Please enter text before generating speech.' });
-  }
-  if (cleanText.length > 5000) {
-    return res.status(400).json({
-      success: false,
-      error: `Text length (${cleanText.length}) exceeds the 5,000-character limit.`,
-    });
-  }
-
-  const safeVoiceId = String(voiceId || '').trim();
-  if (!/^[a-zA-Z0-9_-]{8,64}$/.test(safeVoiceId)) {
-    return res.status(400).json({ success: false, error: 'Invalid ElevenLabs voice ID.' });
-  }
-
-  const normalizedLanguage: 'Hindi' | 'English' | 'Hinglish' =
-    language === 'Hindi' || language === 'Hinglish' ? language : 'English';
-  const normalizedGender: 'female' | 'male' = voiceGender === 'male' ? 'male' : 'female';
-  const modelSpec = AUDIO_STUDIO_MODELS[String(modelId)] || AUDIO_STUDIO_MODELS.eleven_multilingual_v2;
-  const toolId = 'ai_voice_gen';
-  const toolName = 'Vizora AI Audio Studio (TTS)';
-
-  const actor = await resolveExecutionActor(req, { userId, userEmail, userName });
-  const idemKey = requestId ? `${actor.userId}:${requestId}` : '';
-  if (idemKey) {
-    const cached = processedIdempotencyResults.get(idemKey);
-    if (cached) return res.status(cached.statusCode).json(cached.payload);
-  }
-
-  const reservation = await reserveActorCredits(actor, toolId, toolName, requestId);
-  if (!reservation.ok) {
-    return res.status(reservation.status).json({
-      success: false,
-      error: reservation.error,
-      creditsBalance: reservation.balanceAfter,
-    });
-  }
-
-  const elevenKey = (process.env.ELEVENLABS_API_KEY || '').trim();
-  if (!elevenKey || elevenKey.length <= 10) {
-    const refundedBal = await refundActorCredits(
-      actor,
-      reservation.cost,
-      toolName,
-      'ELEVENLABS_API_KEY is not configured',
-      requestId
-    );
-    const historyItem = recordGenerationHistory({
-      userId: actor.userId,
-      projectName: `AI Audio (${voiceName}): ${cleanText.slice(0, 32)}`,
-      projectType: 'audio',
-      toolId,
-      toolName,
-      prompt: cleanText,
-      status: 'refunded',
-      errorMessage: 'ELEVENLABS_API_KEY is missing in server environment secrets.',
-      usedCredits: 0,
-    });
-    return res.status(503).json({
-      success: false,
-      status: 'configuration_required',
-      refunded: reservation.cost > 0,
-      creditsBalance: refundedBal,
-      historyItem,
-      error:
-        'ElevenLabs Text-to-Speech API key (ELEVENLABS_API_KEY) is not configured in Settings > Secrets or Supabase Edge Function Secrets. Your credits were automatically refunded.',
-    });
-  }
-
-  const vsPayload: Record<string, number | boolean> = {};
-  if (modelSpec.supportsStability && voiceSettings.stability !== undefined) {
-    vsPayload.stability = Math.min(1, Math.max(0, Number(voiceSettings.stability)));
-  }
-  if (modelSpec.supportsSimilarityBoost && voiceSettings.similarityBoost !== undefined) {
-    vsPayload.similarity_boost = Math.min(1, Math.max(0, Number(voiceSettings.similarityBoost)));
-  }
-  if (modelSpec.supportsStyle && voiceSettings.style !== undefined) {
-    vsPayload.style = Math.min(1, Math.max(0, Number(voiceSettings.style)));
-  }
-  if (modelSpec.supportsSpeakerBoost && voiceSettings.useSpeakerBoost !== undefined) {
-    vsPayload.use_speaker_boost = Boolean(voiceSettings.useSpeakerBoost);
-  }
-  if (modelSpec.supportsSpeed && voiceSettings.speed !== undefined) {
-    vsPayload.speed = Math.min(1.2, Math.max(0.7, Number(voiceSettings.speed)));
-  }
-
-  try {
-    const elevenResp = await fetch(
-      `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(safeVoiceId)}?output_format=mp3_44100_128`,
-      {
-        method: 'POST',
-        headers: {
-          'xi-api-key': elevenKey,
-          'Content-Type': 'application/json',
-          Accept: 'audio/mpeg',
-        },
-        body: JSON.stringify({
-          text: cleanText,
-          model_id: modelSpec.id,
-          voice_settings: vsPayload,
-        }),
-      }
-    );
-
-    if (!elevenResp.ok) {
-      let detail = '';
+  // Coalesce concurrent polls for the same jobId so refunds/completions never double-fire
+  let pollPromise = inFlightVideoPolls.get(jobId);
+  if (!pollPromise) {
+    pollPromise = (async () => {
       try {
-        const errJson: any = await elevenResp.json();
-        detail = errJson?.detail?.message || errJson?.detail || errJson?.message || JSON.stringify(errJson);
-      } catch {
-        detail = await elevenResp.text().catch(() => '');
-      }
-      const friendlyMsg =
-        elevenResp.status === 401
-          ? 'ElevenLabs API key rejected (401 Unauthorized).'
-          : elevenResp.status === 429
-            ? `ElevenLabs rate limit or character quota reached: ${detail || '429 Too Many Requests'}`
-            : `ElevenLabs synthesis error (${elevenResp.status}): ${detail || 'Upstream error'}`;
-
-      const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, friendlyMsg, requestId);
-      const historyItem = recordGenerationHistory({
-        userId: actor.userId,
-        projectName: `AI Audio (${voiceName}): ${cleanText.slice(0, 32)}`,
-        projectType: 'audio',
-        toolId,
-        toolName,
-        prompt: cleanText,
-        status: 'refunded',
-        errorMessage: friendlyMsg,
-        usedCredits: 0,
-      });
-
-      return res.status(elevenResp.status === 429 ? 429 : 502).json({
-        success: false,
-        status: elevenResp.status === 429 ? 'rate_limited' : 'api_error',
-        refunded: reservation.cost > 0,
-        creditsBalance: refundedBal,
-        historyItem,
-        error: `${friendlyMsg}${reservation.cost > 0 ? ` (${reservation.cost} credits refunded.)` : ''}`,
-      });
-    }
-
-    const arrayBuf = await elevenResp.arrayBuffer();
-    const mp3Buffer = Buffer.from(arrayBuf);
-    if (mp3Buffer.byteLength < 100) {
-      throw new Error('ElevenLabs returned empty MP3 audio data.');
-    }
-
-    const audioDataUrl = `data:audio/mpeg;base64,${mp3Buffer.toString('base64')}`;
-
-    // Upload MP3 & insert history record in Supabase when configured for authenticated UUID users
-    let storageUrl: string | undefined;
-    let storagePath: string | undefined;
-    let historyRecord: any;
-
-    const supa = getSupabaseAdmin();
-    if (supa && UUID_REGEX.test(actor.userId)) {
-      const candidatePath = `${actor.userId}/${Date.now()}_${safeVoiceId}.mp3`;
-      const { error: uploadErr } = await supa.storage.from('vizora-audio').upload(candidatePath, mp3Buffer, {
-        contentType: 'audio/mpeg',
-        upsert: true,
-      });
-      if (!uploadErr) {
-        storagePath = candidatePath;
-        const { data: pubData } = supa.storage.from('vizora-audio').getPublicUrl(candidatePath);
-        storageUrl = pubData?.publicUrl || undefined;
-      }
-      const { data: row } = await supa
-        .from('ai_audio_history')
-        .insert({
-          user_id: actor.userId,
-          original_text: cleanText,
-          voice_id: safeVoiceId,
-          voice_name: String(voiceName),
-          voice_gender: normalizedGender,
-          language: normalizedLanguage,
-          model_id: modelSpec.id,
-          voice_settings: vsPayload,
-          audio_url: storageUrl || audioDataUrl,
-          storage_path: storagePath || null,
-          bucket_name: 'vizora-audio',
-          credits_used: reservation.cost,
-        })
-        .select('*')
-        .maybeSingle();
-      historyRecord = row || undefined;
-    }
-
-    const historyItem = recordGenerationHistory({
-      userId: actor.userId,
-      projectName: `AI Audio (${voiceName} · ${normalizedLanguage}): ${cleanText.slice(0, 28)}`,
-      projectType: 'audio',
-      toolId,
-      toolName,
-      prompt: cleanText,
-      previewUrl: storageUrl || audioDataUrl,
-      outputText: `${normalizedLanguage} · ${voiceName} (${normalizedGender}) · ${modelSpec.name}`,
-      status: 'completed',
-      usedCredits: reservation.cost,
-    });
-
-    const payload = {
-      success: true,
-      provider: 'elevenlabs',
-      audioDataUrl,
-      storageUrl,
-      storagePath,
-      voiceId: safeVoiceId,
-      voiceName: String(voiceName),
-      voiceGender: normalizedGender,
-      language: normalizedLanguage,
-      modelId: modelSpec.id,
-      voiceSettings: vsPayload,
-      bypassedCredits: reservation.bypassed,
-      creditsUsed: reservation.cost,
-      creditsBalance: actor.serverUser.aiCreditsBalance,
-      historyRecord,
-      historyItem,
-    };
-    if (idemKey) processedIdempotencyResults.set(idemKey, { timestamp: Date.now(), statusCode: 200, payload });
-    return res.json(payload);
-  } catch (err: any) {
-    console.error('ElevenLabs TTS error:', err);
-    const errMsg = err?.message || 'Speech synthesis failed.';
-    const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, errMsg, requestId);
-    const historyItem = recordGenerationHistory({
-      userId: actor.userId,
-      projectName: `AI Audio (${voiceName}): ${cleanText.slice(0, 32)}`,
-      projectType: 'audio',
-      toolId,
-      toolName,
-      prompt: cleanText,
-      status: 'refunded',
-      errorMessage: errMsg,
-      usedCredits: 0,
-    });
-    return res.status(502).json({
-      success: false,
-      status: 'api_error',
-      refunded: reservation.cost > 0,
-      creditsBalance: refundedBal,
-      historyItem,
-      error: `${errMsg}${reservation.cost > 0 ? ` (${reservation.cost} credits automatically refunded.)` : ''}`,
-    });
-  }
-});
-
-app.post('/api/ai-audio-studio/script', async (req, res) => {
-  const {
-    businessName,
-    productOrService,
-    targetAudience,
-    language = 'Hinglish',
-    duration = '30s',
-    adStyle = 'AIDA',
-    requestId,
-    userId = 'usr_guest',
-    userEmail,
-    userName,
-  } = req.body || {};
-
-  const cleanBiz = String(businessName || '').trim();
-  const cleanProduct = String(productOrService || '').trim();
-  const cleanAudience = String(targetAudience || '').trim();
-
-  if (!cleanBiz || !cleanProduct || !cleanAudience) {
-    return res.status(400).json({
-      success: false,
-      error: 'Business Name, Product or Service, and Target Audience are required.',
-    });
-  }
-
-  const normalizedLanguage: 'Hindi' | 'English' | 'Hinglish' =
-    language === 'Hindi' || language === 'English' ? language : 'Hinglish';
-  const normalizedDuration = ['15s', '30s', '45s', '60s'].includes(String(duration))
-    ? String(duration)
-    : '30s';
-  const normalizedStyle = ['AIDA', 'PAS', 'BAB', 'Storytelling'].includes(String(adStyle))
-    ? String(adStyle)
-    : 'AIDA';
-
-  const toolId = 'ai_ad_copy';
-  const toolName = 'AI Ad Script Writer';
-
-  const actor = await resolveExecutionActor(req, { userId, userEmail, userName });
-  const idemKey = requestId ? `${actor.userId}:${requestId}` : '';
-  if (idemKey) {
-    const cached = processedIdempotencyResults.get(idemKey);
-    if (cached) return res.status(cached.statusCode).json(cached.payload);
-  }
-
-  const reservation = await reserveActorCredits(actor, toolId, toolName, requestId);
-  if (!reservation.ok) {
-    return res.status(reservation.status).json({
-      success: false,
-      error: reservation.error,
-      creditsBalance: reservation.balanceAfter,
-    });
-  }
-
-  const ai = getAiClient();
-  if (!ai) {
-    const refundedBal = await refundActorCredits(
-      actor,
-      reservation.cost,
-      toolName,
-      'GEMINI_API_KEY is missing',
-      requestId
-    );
-    return res.status(503).json({
-      success: false,
-      status: 'configuration_required',
-      refunded: reservation.cost > 0,
-      creditsBalance: refundedBal,
-      error: 'Gemini API key is not configured on the server. Credits automatically refunded.',
-    });
-  }
-
-  const durationWordTargets: Record<string, string> = {
-    '15s': '35-45 spoken words',
-    '30s': '70-85 spoken words',
-    '45s': '105-125 spoken words',
-    '60s': '140-165 spoken words',
-  };
-
-  try {
-    const response = await withRetry(() =>
-      ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: `Generate an advertisement voiceover script for:
-- Business Name: ${cleanBiz}
-- Product / Service: ${cleanProduct}
-- Target Audience: ${cleanAudience}
-- Language: ${normalizedLanguage} (${
-          normalizedLanguage === 'Hindi'
-            ? 'Natural Devanagari Hindi with conversational phrasing'
-            : normalizedLanguage === 'Hinglish'
-              ? 'Natural Indian Hinglish mixing crisp English hooks with relatable Hindi sentences in Roman script'
-              : 'Crisp persuasive global English'
-        })
-- Video Duration: ${normalizedDuration} (${durationWordTargets[normalizedDuration]})
-- Ad Framework Style: ${normalizedStyle}`,
-        config: {
-          systemInstruction:
-            'You are a senior commercial ad copywriter for Indian & global D2C brands. Write spoken voiceover scripts formatted specifically for Text-to-Speech synthesis: no stage directions, no square-bracket SFX notes, no speaker prefixes—just smooth, natural spoken sentences with clean punctuation pauses.',
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              spokenScript: {
-                type: Type.STRING,
-                description:
-                  'Pure spoken advertisement voiceover script ready for direct Text-to-Speech synthesis, with natural commas and periods.',
+        const pollRes = await pollVideoGenerationJob(jobId);
+        if (pollRes.status === 'completed' && pollRes.videoUrl) {
+          updateProviderStatus('gemini_video', 'connected');
+          if (job && job.status === 'processing') {
+            job.status = 'completed';
+            job.videoUrl = pollRes.videoUrl;
+            recordProviderUsage({
+              userId: job.userId,
+              providerId: 'gemini_video',
+              endpoint: '/api/ai/video',
+              unitsUsed: 1,
+              unitType: 'clip',
+              estimatedCostUSD: 0.25,
+              vizoraCreditsCharged: job.cost,
+              status: 'success',
+            });
+            const historyItem = recordGenerationHistory({
+              userId: job.userId,
+              projectName: `AI Video: ${job.prompt.slice(0, 32)}`,
+              projectType: 'video',
+              toolId: job.toolId,
+              toolName: job.toolName,
+              prompt: job.prompt,
+              outputText: `Generated ${job.aspectRatio} ${job.resolution} AI video clip.`,
+              status: 'completed',
+              usedCredits: job.cost,
+            });
+            persistServerState();
+            const userRec = ensureUserRecord(job.userId);
+            return {
+              statusCode: 200,
+              body: {
+                success: true,
+                status: 'completed',
+                jobId,
+                videoUrl: pollRes.videoUrl,
+                creditsBalance: userRec.aiCreditsBalance,
+                historyItem,
               },
-              hookLine: {
-                type: Type.STRING,
-                description: 'Short 1-line opening attention hook summary.',
-              },
-              ctaLine: {
-                type: Type.STRING,
-                description: 'Closing call-to-action summary.',
-              },
+            };
+          }
+          return {
+            statusCode: 200,
+            body: { success: true, status: 'completed', jobId, videoUrl: pollRes.videoUrl },
+          };
+        }
+
+        if (pollRes.status === 'failed') {
+          const errMsg = formatGeminiError(pollRes.errorMessage, 'AI video job failed.');
+          let refundedBal: number | undefined;
+          let historyItem: any;
+          if (job && job.status === 'processing') {
+            job.status = 'failed';
+            job.errorMessage = errMsg;
+            const userRec = ensureUserRecord(job.userId);
+            const actor: ExecutionActor = {
+              userId: job.userId,
+              email: userRec.email,
+              isAdmin: job.isAdmin,
+              isGuest: false,
+              serverUser: userRec,
+            };
+            refundedBal = await refundActorCredits(actor, job.cost, job.toolName, errMsg, job.requestId);
+            historyItem = recordGenerationHistory({
+              userId: job.userId,
+              projectName: `AI Video: ${job.prompt.slice(0, 32)}`,
+              projectType: 'video',
+              toolId: job.toolId,
+              toolName: job.toolName,
+              prompt: job.prompt,
+              status: 'refunded',
+              errorMessage: errMsg,
+              usedCredits: 0,
+            });
+            persistServerState();
+          }
+          return {
+            statusCode: 200,
+            body: {
+              success: true,
+              status: 'failed',
+              jobId,
+              refunded: Boolean(job && job.cost > 0),
+              creditsBalance: refundedBal,
+              historyItem,
+              error: `${errMsg}${job && job.cost > 0 ? ` (${job.cost} credits automatically refunded.)` : ''}`,
             },
-            required: ['spokenScript', 'hookLine', 'ctaLine'],
+          };
+        }
+
+        return { statusCode: 200, body: { success: true, status: 'processing', jobId } };
+      } catch (err: any) {
+        return {
+          statusCode: 502,
+          body: {
+            success: false,
+            error: formatGeminiError(err, 'Failed to poll AI video job.'),
           },
-        },
-      })
-    );
-
-    const rawText = (response.text || '').trim();
-    const parsed = JSON.parse(rawText);
-    const spokenScript = String(parsed?.spokenScript || '').trim();
-    if (!spokenScript) {
-      throw new Error('AI Script Writer returned empty script text.');
-    }
-
-    updateProviderStatus('gemini_text', 'connected');
-    recordProviderUsage({
-      userId: actor.userId,
-      providerId: 'gemini_text',
-      endpoint: '/api/ai-audio-studio/script',
-      unitsUsed: spokenScript.length,
-      unitType: 'chars',
-      estimatedCostUSD: Number(((spokenScript.length / 1000) * 0.0005).toFixed(4)),
-      vizoraCreditsCharged: reservation.cost,
-      status: 'success',
-    });
-
-    const historyItem = recordGenerationHistory({
-      userId: actor.userId,
-      projectName: `Ad Script (${normalizedStyle}): ${cleanBiz}`,
-      projectType: 'content',
-      toolId,
-      toolName,
-      prompt: `${cleanBiz} · ${cleanProduct} (${normalizedDuration}, ${normalizedLanguage})`,
-      outputText: spokenScript,
-      status: 'completed',
-      usedCredits: reservation.cost,
-    });
-
-    const payload = {
-      success: true,
-      script: spokenScript,
-      hookLine: String(parsed?.hookLine || ''),
-      ctaLine: String(parsed?.ctaLine || ''),
-      language: normalizedLanguage,
-      duration: normalizedDuration,
-      adStyle: normalizedStyle,
-      bypassedCredits: reservation.bypassed,
-      creditsUsed: reservation.cost,
-      creditsBalance: actor.serverUser.aiCreditsBalance,
-      historyItem,
-    };
-    if (idemKey) processedIdempotencyResults.set(idemKey, { timestamp: Date.now(), statusCode: 200, payload });
-    return res.json(payload);
-  } catch (err: any) {
-    console.error('Ad Script Writer error:', err);
-    const errMsg = err?.message || 'Failed to generate ad script.';
-    const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, errMsg, requestId);
-    return res.status(502).json({
-      success: false,
-      status: 'api_error',
-      refunded: reservation.cost > 0,
-      creditsBalance: refundedBal,
-      error: `${errMsg}${reservation.cost > 0 ? ` (${reservation.cost} credits automatically refunded.)` : ''}`,
-    });
+        };
+      } finally {
+        inFlightVideoPolls.delete(jobId);
+      }
+    })();
+    inFlightVideoPolls.set(jobId, pollPromise);
   }
+
+  const outcome = await pollPromise;
+  return res.status(outcome.statusCode).json(outcome.body);
 });
 
 // ==========================================
@@ -4600,26 +3986,113 @@ app.get('/api/admin/providers', requireAdmin, requireRole('super_admin', 'admin'
 
 app.post('/api/admin/providers/test', requireAdmin, requireRole('super_admin', 'admin'), async (req, res) => {
   const { providerId } = req.body || {};
-  const ai = getAiClient();
+  const clients = getGeminiClients();
 
   const targets = providerId
     ? serverState.aiProviders.filter((p) => p.providerId === providerId)
     : serverState.aiProviders;
 
   for (const prov of targets) {
-    if (prov.providerId.startsWith('gemini_') || prov.providerId === 'lyria_music') {
-      if (!ai) {
+    if (prov.providerId === 'gemini_text') {
+      if (!clients) {
         updateProviderStatus(prov.providerId, 'configuration_required', 'GEMINI_API_KEY is missing in Secrets.');
         continue;
       }
       try {
-        const resp = await ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: 'Reply with OK.',
+        await generateContentText({
+          promptText: 'Reply with OK.',
+          systemInstruction: 'Connectivity test.',
         });
-        if (resp.text) updateProviderStatus(prov.providerId, 'connected');
+        updateProviderStatus(prov.providerId, 'connected');
       } catch (err: any) {
-        updateProviderStatus(prov.providerId, 'api_error', err?.message || 'Connection test failed.');
+        updateProviderStatus(prov.providerId, 'api_error', formatGeminiError(err, 'Text API test failed.'));
+      }
+      continue;
+    }
+
+    if (prov.providerId === 'gemini_tts') {
+      if (!clients) {
+        updateProviderStatus(prov.providerId, 'configuration_required', 'GEMINI_API_KEY is missing in Secrets.');
+        continue;
+      }
+      try {
+        await generateSpeechAudio({ text: 'OK.', voice: 'Kore', language: 'English', mode: 'single' });
+        updateProviderStatus(prov.providerId, 'connected');
+      } catch (err: any) {
+        updateProviderStatus(prov.providerId, 'api_error', formatGeminiError(err, 'TTS API test failed.'));
+      }
+      continue;
+    }
+
+    if (prov.providerId === 'gemini_asr') {
+      if (!clients) {
+        updateProviderStatus(prov.providerId, 'configuration_required', 'GEMINI_API_KEY is missing in Secrets.');
+        continue;
+      }
+      try {
+        await transcribeOrCaptionAudio({ dialogueText: 'Hello world.', language: 'English' });
+        updateProviderStatus(prov.providerId, 'connected');
+      } catch (err: any) {
+        updateProviderStatus(prov.providerId, 'api_error', formatGeminiError(err, 'ASR API test failed.'));
+      }
+      continue;
+    }
+
+    if (prov.providerId === 'gemini_image') {
+      if (!clients) {
+        updateProviderStatus(prov.providerId, 'configuration_required', 'GEMINI_API_KEY is missing in Secrets.');
+        continue;
+      }
+      try {
+        await generateOrEditImage({ prompt: 'Minimal blue dot on white', aspectRatio: '1:1' });
+        updateProviderStatus(prov.providerId, 'connected');
+      } catch (err: any) {
+        updateProviderStatus(prov.providerId, 'api_error', formatGeminiError(err, 'Image API test failed.'));
+      }
+      continue;
+    }
+
+    if (prov.providerId === 'lyria_music') {
+      if (!clients) {
+        updateProviderStatus(prov.providerId, 'configuration_required', 'GEMINI_API_KEY is missing in Secrets.');
+        continue;
+      }
+      if (!providerId) {
+        // Avoid triggering a slow 30s music stream on bulk health-check unless specifically tested
+        updateProviderStatus(
+          prov.providerId,
+          prov.status === 'connected' ? 'connected' : 'configuration_required',
+          prov.lastError || 'Click Test on Lyria Music specifically to verify paid billing access.'
+        );
+        continue;
+      }
+      try {
+        await generateMusicTrack({ prompt: 'Calm ambient sine tone', mood: 'ambient' });
+        updateProviderStatus(prov.providerId, 'connected');
+      } catch (err: any) {
+        updateProviderStatus(prov.providerId, 'api_error', formatGeminiError(err, 'Lyria Music API test failed.'));
+      }
+      continue;
+    }
+
+    if (prov.providerId === 'gemini_video') {
+      if (!clients) {
+        updateProviderStatus(prov.providerId, 'configuration_required', 'GEMINI_API_KEY is missing in Secrets.');
+        continue;
+      }
+      if (!providerId) {
+        updateProviderStatus(
+          prov.providerId,
+          prov.status === 'connected' ? 'connected' : 'configuration_required',
+          prov.lastError || 'Click Test on Omni Video specifically to verify paid billing access.'
+        );
+        continue;
+      }
+      try {
+        await createVideoGenerationJob({ prompt: 'Blue wave motion', aspectRatio: '16:9', duration: '5s', resolution: '720p' });
+        updateProviderStatus(prov.providerId, 'connected');
+      } catch (err: any) {
+        updateProviderStatus(prov.providerId, 'api_error', formatGeminiError(err, 'Video API test failed.'));
       }
       continue;
     }

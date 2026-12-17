@@ -17,9 +17,6 @@ import {
   Coins,
   Layers,
   AudioLines,
-  Palette,
-  AudioWaveform,
-  Bot,
 } from 'lucide-react';
 import {
   BUSINESS_SUPPORT,
@@ -77,7 +74,7 @@ export const HomePage: React.FC<HomePageProps> = ({ onNavigate, onOpenAuth }) =>
                 className="h-11 sm:h-12 w-auto object-contain vizora-logo-hover-glow"
               />
               <span className="hidden sm:inline text-xs font-bold text-slate-600 border-l border-slate-200 pl-3">
-                Multi-Track Video, Design, Voice, Photo & AI SaaS
+                Video, Photo, Audio & AI Creative Studio
               </span>
             </div>
           </div>
@@ -144,26 +141,7 @@ export const HomePage: React.FC<HomePageProps> = ({ onNavigate, onOpenAuth }) =>
           </div>
 
           {/* Interactive Feature Teaser Cards */}
-          <div className="mt-16 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 max-w-6xl mx-auto text-left">
-            {/* Design Studio teaser */}
-            <div
-              onClick={() => onNavigate('design-studio')}
-              className="p-6 rounded-3xl bg-white border border-slate-200 shadow-xs hover:shadow-lg hover:border-blue-400 transition-all cursor-pointer group"
-            >
-              <div className="w-12 h-12 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center mb-4 group-hover:scale-110 transition-transform">
-                <Palette className="w-6 h-6" />
-              </div>
-              <h3 className="font-bold text-lg text-slate-900 group-hover:text-indigo-600 transition-colors">
-                Canva-Style Design Studio
-              </h3>
-              <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-                Multi-page drag-and-drop canvas, 14 template categories, custom fonts, PNG/JPG/PDF export & Video handoff.
-              </p>
-              <div className="mt-4 text-xs font-bold text-indigo-600 flex items-center gap-1">
-                Open Design Studio <ArrowRight className="w-3.5 h-3.5" />
-              </div>
-            </div>
-
+          <div className="mt-16 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6 max-w-6xl mx-auto text-left">
             {/* Video teaser */}
             <div
               onClick={() => onNavigate('video-editor')}
@@ -173,32 +151,13 @@ export const HomePage: React.FC<HomePageProps> = ({ onNavigate, onOpenAuth }) =>
                 <Video className="w-6 h-6" />
               </div>
               <h3 className="font-bold text-lg text-slate-900 group-hover:text-blue-600 transition-colors">
-                CapCut-Style Video Studio
+                Video Editing Studio
               </h3>
               <p className="text-xs text-slate-500 mt-1 leading-relaxed">
                 5-track timeline, stickers, LUT grades, speed ramps, bilingual captions, and 720p/1080p/2K/4K MP4 export.
               </p>
               <div className="mt-4 text-xs font-bold text-blue-600 flex items-center gap-1">
                 Open Video Timeline <ArrowRight className="w-3.5 h-3.5" />
-              </div>
-            </div>
-
-            {/* AI Voice Studio teaser */}
-            <div
-              onClick={() => onNavigate('voice-studio')}
-              className="p-6 rounded-3xl bg-white border border-slate-200 shadow-xs hover:shadow-lg hover:border-purple-400 transition-all cursor-pointer group"
-            >
-              <div className="w-12 h-12 rounded-2xl bg-purple-50 text-purple-600 flex items-center justify-center mb-4 group-hover:scale-110 transition-transform">
-                <AudioWaveform className="w-6 h-6" />
-              </div>
-              <h3 className="font-bold text-lg text-slate-900 group-hover:text-purple-600 transition-colors">
-                AI Voice & Music Studio
-              </h3>
-              <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-                Hindi & English Gemini TTS, multi-speaker dialogue, Lyria AI music tracks, and Speech-to-Text.
-              </p>
-              <div className="mt-4 text-xs font-bold text-purple-600 flex items-center gap-1">
-                Open AI Voice Studio <ArrowRight className="w-3.5 h-3.5" />
               </div>
             </div>
 
@@ -211,7 +170,7 @@ export const HomePage: React.FC<HomePageProps> = ({ onNavigate, onOpenAuth }) =>
                 <ImageIcon className="w-6 h-6" />
               </div>
               <h3 className="font-bold text-lg text-slate-900 group-hover:text-fuchsia-600 transition-colors">
-                Photoshop-Style Photo Studio
+                Photo Editing Studio
               </h3>
               <p className="text-xs text-slate-500 mt-1 leading-relaxed">
                 Layered blending, brush/eraser, crop & resize, AI BG removal, AI enhance, and PNG/JPG/WebP export.
@@ -240,22 +199,22 @@ export const HomePage: React.FC<HomePageProps> = ({ onNavigate, onOpenAuth }) =>
               </div>
             </div>
 
-            {/* Central AI Creative Assistant teaser */}
+            {/* AI Tools Suite teaser */}
             <div
-              onClick={() => onNavigate('ai-assistant')}
-              className="p-6 rounded-3xl bg-gradient-to-br from-slate-900 to-indigo-950 text-white border border-slate-800 shadow-xs hover:shadow-xl transition-all cursor-pointer group"
+              onClick={() => onNavigate('ai-tools')}
+              className="p-6 rounded-3xl bg-white border border-slate-200 shadow-xs hover:shadow-lg hover:border-indigo-400 transition-all cursor-pointer group"
             >
-              <div className="w-12 h-12 rounded-2xl bg-white/10 text-amber-300 flex items-center justify-center mb-4 group-hover:scale-110 transition-transform">
-                <Bot className="w-6 h-6" />
+              <div className="w-12 h-12 rounded-2xl bg-purple-50 text-purple-600 flex items-center justify-center mb-4 group-hover:scale-110 transition-transform">
+                <Wand2 className="w-6 h-6" />
               </div>
-              <h3 className="font-bold text-lg text-white">
-                AI Creative Assistant
+              <h3 className="font-bold text-lg text-slate-900 group-hover:text-purple-600 transition-colors">
+                AI Tools Suite
               </h3>
-              <p className="text-xs text-slate-300 mt-1 leading-relaxed">
-                One prompt creates ad copy, product image, Design Studio poster, voiceover, and Video Studio reel.
+              <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+                Text-to-Image, BG Removal, Hindi/English AI Voiceovers, Auto-Captions, and Script Copywriters.
               </p>
-              <div className="mt-4 text-xs font-bold text-amber-300 flex items-center gap-1">
-                Launch Campaign Assistant <ArrowRight className="w-3.5 h-3.5" />
+              <div className="mt-4 text-xs font-bold text-purple-600 flex items-center gap-1">
+                Explore AI Tools <ArrowRight className="w-3.5 h-3.5" />
               </div>
             </div>
           </div>

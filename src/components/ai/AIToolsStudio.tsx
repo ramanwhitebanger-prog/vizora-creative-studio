@@ -18,7 +18,6 @@ import {
   Star,
   ExternalLink,
   ShieldAlert,
-  Palette,
   Film,
 } from 'lucide-react';
 import { AIProject, AspectRatio, ProjectType } from '../../types';
@@ -289,7 +288,13 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
         });
         if (!ok || !data?.success) {
           if (typeof data?.creditsBalance === 'number') {
-            store.syncCreditsFromServer(data.creditsBalance);
+            store.syncCreditsFromServer(
+              data.creditsBalance,
+              data.refunded ? 'refund' : undefined,
+              currentToolObj.toolName,
+              data.refunded ? 0 : undefined,
+              data.error
+            );
           }
           if (data?.historyItem) store.addGenerationHistory(data.historyItem);
           setErrorStatus(data?.status || 'api_error');
@@ -383,7 +388,13 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
         });
         if (!ok || !data?.success) {
           if (typeof data?.creditsBalance === 'number') {
-            store.syncCreditsFromServer(data.creditsBalance);
+            store.syncCreditsFromServer(
+              data.creditsBalance,
+              data.refunded ? 'refund' : undefined,
+              currentToolObj.toolName,
+              data.refunded ? 0 : undefined,
+              data.error
+            );
           }
           if (data?.historyItem) store.addGenerationHistory(data.historyItem);
           setErrorStatus(data?.status || 'api_error');
@@ -415,8 +426,9 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
         return;
       }
 
-      // 2. TTS Voiceover Route
-      if (toolId === 'ai_voice_gen') {
+      // 2. TTS Voiceover & Multi-Speaker Dialogue Route
+      if (toolId === 'ai_voice_gen' || toolId === 'ai_dialogue_gen') {
+        const ttsMode = toolId === 'ai_dialogue_gen' ? 'dialogue' : 'single';
         const { ok, data, error } = await safeFetchJson('/api/ai/tts', {
           method: 'POST',
           headers: authHeaders,
@@ -426,6 +438,7 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
             voice: voiceName,
             style: voiceStyle,
             language,
+            mode: ttsMode,
           }),
         });
         if (!ok || !data?.success) {
@@ -450,14 +463,23 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
           'deduction',
           currentToolObj.toolName,
           -data.creditsUsed,
-          `TTS (${voiceName} • ${language})`
+          ttsMode === 'dialogue'
+            ? `Dialogue (${language})`
+            : `TTS (${voiceName} • ${language})`
         );
         setOutputAudioUrl(data.audioDataUrl);
-        setOutputResult(`Studio WAV voiceover generated using ${voiceName} (${language}).`);
+        setOutputResult(
+          ttsMode === 'dialogue'
+            ? `Studio WAV multi-speaker dialogue generated (${language}).`
+            : `Studio WAV voiceover generated using ${voiceName} (${language}).`
+        );
         const aiProj: AIProject = {
           id: `proj_ai_${Date.now()}`,
           userId: user.id,
-          title: `Voiceover (${voiceName}): ${prompt.slice(0, 24)}`,
+          title:
+            ttsMode === 'dialogue'
+              ? `Dialogue: ${prompt.slice(0, 24)}`
+              : `Voiceover (${voiceName}): ${prompt.slice(0, 24)}`,
           type: 'ai',
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
@@ -469,7 +491,10 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
             category: 'audio',
             prompt,
             language,
-            outputResult: `Voiceover (${voiceName})`,
+            outputResult:
+              ttsMode === 'dialogue'
+                ? `Multi-Speaker Dialogue (${language})`
+                : `Voiceover (${voiceName})`,
             outputAudioUrl: data.audioDataUrl,
             creditsUsed: data.creditsUsed,
           },
@@ -482,10 +507,14 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
           fileFormat: 'wav',
           url: data.audioDataUrl,
           sizeMB: 1.2,
-          tags: ['tts', language.toLowerCase()],
+          tags: ['tts', ttsMode, language.toLowerCase()],
         });
         if (data.historyItem) store.addGenerationHistory({ ...data.historyItem, projectId: aiProj.id });
-        setNotification(`Voiceover ready! ${data.creditsUsed} Credits deducted.`);
+        setNotification(
+          isAdminSession || data.creditsUsed === 0
+            ? 'Voice audio ready (Admin Unlimited Credits).'
+            : `Voice audio ready! ${data.creditsUsed} Credits deducted.`
+        );
         setIsProcessing(false);
         return;
       }
@@ -505,7 +534,13 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
         });
         if (!ok || !data?.success) {
           if (typeof data?.creditsBalance === 'number') {
-            store.syncCreditsFromServer(data.creditsBalance);
+            store.syncCreditsFromServer(
+              data.creditsBalance,
+              data.refunded ? 'refund' : undefined,
+              currentToolObj.toolName,
+              data.refunded ? 0 : undefined,
+              data.error
+            );
           }
           if (data?.historyItem) store.addGenerationHistory(data.historyItem);
           setErrorStatus(data?.status || 'api_error');
@@ -577,7 +612,13 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
         });
         if (!ok || !data?.success) {
           if (typeof data?.creditsBalance === 'number') {
-            store.syncCreditsFromServer(data.creditsBalance);
+            store.syncCreditsFromServer(
+              data.creditsBalance,
+              data.refunded ? 'refund' : undefined,
+              currentToolObj.toolName,
+              data.refunded ? 0 : undefined,
+              data.error
+            );
           }
           if (data?.historyItem) store.addGenerationHistory(data.historyItem);
           setErrorStatus(data?.status || 'api_error');
@@ -661,7 +702,13 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
 
       if (!ok || !data?.success) {
         if (typeof data?.creditsBalance === 'number') {
-          store.syncCreditsFromServer(data.creditsBalance);
+          store.syncCreditsFromServer(
+            data.creditsBalance,
+            data.refunded ? 'refund' : undefined,
+            currentToolObj.toolName,
+            data.refunded ? 0 : undefined,
+            data.error
+          );
         }
         if (data?.historyItem) store.addGenerationHistory(data.historyItem);
         setErrorStatus(data?.status || 'api_error');
@@ -1006,10 +1053,13 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
                     <option value="4:5">4:5 (Instagram Portrait)</option>
                   </select>
                 </div>
-              ) : currentToolObj.toolId === 'ai_voice_gen' ? (
+              ) : currentToolObj.toolId === 'ai_voice_gen' ||
+                currentToolObj.toolId === 'ai_dialogue_gen' ? (
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Voice Actor (Male / Female)
+                    {currentToolObj.toolId === 'ai_dialogue_gen'
+                      ? 'Primary Host Voice'
+                      : 'Voice Actor (Male / Female)'}
                   </label>
                   <select
                     value={voiceName}
@@ -1039,7 +1089,8 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
               )}
             </div>
 
-            {currentToolObj.toolId === 'ai_voice_gen' && (
+            {(currentToolObj.toolId === 'ai_voice_gen' ||
+              currentToolObj.toolId === 'ai_dialogue_gen') && (
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1">
                   Voice Delivery Style
@@ -1088,7 +1139,7 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
                     <Check className="w-3.5 h-3.5 stroke-[3]" />
                   </div>
                   <span className="text-xs font-bold text-slate-800">
-                    Saved to Generation History & Shared Media Library
+                    Saved to Generation History
                   </span>
                 </div>
 
@@ -1103,21 +1154,6 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
                         <Download className="w-3.5 h-3.5" />
                         Download PNG
                       </a>
-                      <button
-                        onClick={() => {
-                          store.setStudioHandoff({
-                            targetStudio: 'design',
-                            kind: 'image',
-                            title: prompt.slice(0, 32) || 'AI Generated Image',
-                            url: outputImageUrl,
-                          });
-                          onNavigate?.('design-studio');
-                        }}
-                        className="px-2.5 py-1.5 rounded-lg bg-blue-50 text-blue-700 border border-blue-200 text-xs font-bold flex items-center gap-1"
-                      >
-                        <Palette className="w-3.5 h-3.5" />
-                        Open in Design Studio
-                      </button>
                       {onOpenInEditor && (
                         <button
                           onClick={() => onOpenInEditor('photo', { imageUrl: outputImageUrl })}
@@ -1193,7 +1229,9 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
                     <div className="flex items-center gap-2">
                       <a
                         href={outputAudioUrl}
-                        download={`vizora_audio_${Date.now()}.mp3`}
+                        download={`vizora_audio_${Date.now()}.${
+                          outputAudioUrl.startsWith('data:audio/wav') ? 'wav' : 'mp3'
+                        }`}
                         className="text-blue-700 underline flex items-center gap-1"
                       >
                         <Download className="w-3.5 h-3.5" /> Download

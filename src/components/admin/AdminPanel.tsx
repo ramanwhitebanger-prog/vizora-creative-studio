@@ -32,7 +32,6 @@ import {
   Menu,
   X,
   KeyRound,
-  LayoutTemplate,
   ToggleRight,
   Plus,
   Trash2,
@@ -47,8 +46,6 @@ import {
   AIProviderConfig,
   AIToolSetting,
   CreditTransaction,
-  DesignTemplate,
-  DesignTemplateCategory,
   EnquiryRecord,
   EnquiryStatus,
   GenerationHistoryItem,
@@ -103,7 +100,6 @@ type AdminSection =
   | 'image-tools'
   | 'audio-tools'
   | 'content-tools'
-  | 'design-templates'
   | 'studios'
   | 'projects'
   | 'history'
@@ -157,16 +153,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onNavigate, onRequireLog
   const [enquiryNotesDraft, setEnquiryNotesDraft] = useState<Record<string, string>>({});
 
   // Design Templates manager state
-  const [designTemplates, setDesignTemplates] = useState<DesignTemplate[]>(() =>
-    store.getDesignTemplates(true)
-  );
-  const [newTplTitle, setNewTplTitle] = useState('');
-  const [newTplCategory, setNewTplCategory] = useState<DesignTemplateCategory>('Instagram Posts');
-  const [newTplWidth, setNewTplWidth] = useState(1080);
-  const [newTplHeight, setNewTplHeight] = useState(1080);
-  const [newTplBg, setNewTplBg] = useState('#0f172a');
-  const [newTplHeadline, setNewTplHeadline] = useState('New Vizora Campaign');
-
   // Customer management
   const [customerSearch, setCustomerSearch] = useState('');
   const [adjustModalUser, setAdjustModalUser] = useState<User | null>(null);
@@ -730,7 +716,6 @@ WHERE lower(p.email) = lower('ramanwhitebanger@gmail.com');`);
     { id: 'image-tools', label: 'Manage Image Tools', icon: ImageIcon },
     { id: 'audio-tools', label: 'Manage Audio Tools', icon: Mic },
     { id: 'content-tools', label: 'Manage Content Tools', icon: FileText },
-    { id: 'design-templates', label: 'Design Templates', icon: LayoutTemplate, badge: designTemplates.length },
     { id: 'studios', label: 'Studio Modules', icon: ToggleRight },
     { id: 'projects', label: 'Projects & Media', icon: FolderOpen, badge: allProjects.length },
     { id: 'history', label: 'Generation History', icon: History, badge: mergedHistory.length },
@@ -1074,7 +1059,7 @@ WHERE lower(p.email) = lower('ramanwhitebanger@gmail.com');`);
                       </div>
                     ))}
                   </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 text-xs">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 text-xs">
                     <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-between">
                       <span className="text-slate-400">API Telemetry Events</span>
                       <span className="font-black text-white tabular-nums">{serverUsageLogs.length}</span>
@@ -1082,10 +1067,6 @@ WHERE lower(p.email) = lower('ramanwhitebanger@gmail.com');`);
                     <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-between">
                       <span className="text-slate-400">Provider Error Logs</span>
                       <span className="font-black text-purple-300 tabular-nums">{serverErrorLogs.length}</span>
-                    </div>
-                    <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-between">
-                      <span className="text-slate-400">Design Templates</span>
-                      <span className="font-black text-emerald-300 tabular-nums">{designTemplates.filter((t) => t.enabled).length} Active</span>
                     </div>
                   </div>
                 </div>
@@ -1447,173 +1428,6 @@ WHERE lower(p.email) = lower('ramanwhitebanger@gmail.com');`);
             {section === 'audio-tools' && renderToolManagerTable('audio')}
             {section === 'content-tools' && renderToolManagerTable('content')}
 
-            {/* 7B. DESIGN TEMPLATES MANAGER */}
-            {section === 'design-templates' && (
-              <div className="space-y-6">
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    if (!newTplTitle.trim()) return;
-                    const newTpl: DesignTemplate = {
-                      id: `dtpl_custom_${Date.now()}`,
-                      title: newTplTitle.trim(),
-                      category: newTplCategory,
-                      width: newTplWidth,
-                      height: newTplHeight,
-                      backgroundColor: newTplBg,
-                      accentColor: '#7c3aed',
-                      badgeText: 'CUSTOM',
-                      headline: newTplHeadline.trim() || newTplTitle.trim(),
-                      subheadline: 'Double-click any layer to edit',
-                      ctaText: 'Explore Now',
-                      enabled: true,
-                      createdAt: new Date().toISOString(),
-                    };
-                    store.saveDesignTemplate(newTpl);
-                    setDesignTemplates(store.getDesignTemplates(true));
-                    setNewTplTitle('');
-                    showToast('Design template added to Design Studio.');
-                  }}
-                  className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4 text-xs"
-                >
-                  <h2 className="text-lg font-black text-white font-['Space_Grotesk']">
-                    Create Design Studio Template
-                  </h2>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                    <input
-                      type="text"
-                      required
-                      value={newTplTitle}
-                      onChange={(e) => setNewTplTitle(e.target.value)}
-                      placeholder="Template Title (e.g. Festive Promo)"
-                      className="px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white"
-                    />
-                    <select
-                      value={newTplCategory}
-                      onChange={(e) => setNewTplCategory(e.target.value as DesignTemplateCategory)}
-                      className="px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white"
-                    >
-                      {[
-                        'Instagram Posts',
-                        'Instagram Stories',
-                        'Instagram Reel Covers',
-                        'Facebook Posts',
-                        'YouTube Thumbnails',
-                        'YouTube Banners',
-                        'Business Posters',
-                        'Promotional Advertisements',
-                        'Festival Posters',
-                        'Wedding Invitations',
-                        'Product Advertisements',
-                        'Visiting Cards',
-                        'Presentations',
-                        'Custom Designs',
-                      ].map((cat) => (
-                        <option key={cat} value={cat}>
-                          {cat}
-                        </option>
-                      ))}
-                    </select>
-                    <div className="flex gap-2">
-                      <input
-                        type="number"
-                        min={200}
-                        max={4096}
-                        value={newTplWidth}
-                        onChange={(e) => setNewTplWidth(parseInt(e.target.value, 10) || 1080)}
-                        placeholder="W"
-                        className="w-1/2 px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white tabular-nums"
-                      />
-                      <input
-                        type="number"
-                        min={200}
-                        max={4096}
-                        value={newTplHeight}
-                        onChange={(e) => setNewTplHeight(parseInt(e.target.value, 10) || 1080)}
-                        placeholder="H"
-                        className="w-1/2 px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white tabular-nums"
-                      />
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <input
-                        type="color"
-                        value={newTplBg}
-                        onChange={(e) => setNewTplBg(e.target.value)}
-                        className="w-10 h-9 rounded-lg border border-slate-700 bg-slate-950 cursor-pointer"
-                      />
-                      <input
-                        type="text"
-                        value={newTplHeadline}
-                        onChange={(e) => setNewTplHeadline(e.target.value)}
-                        placeholder="Hero text"
-                        className="flex-1 px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white"
-                      />
-                    </div>
-                  </div>
-                  <button
-                    type="submit"
-                    className="px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 text-white font-bold inline-flex items-center gap-1.5"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    Add Template
-                  </button>
-                </form>
-
-                <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3 text-xs">
-                  <h3 className="text-sm font-bold text-white font-['Space_Grotesk']">
-                    Active Design Studio Templates ({designTemplates.length})
-                  </h3>
-                  <div className="divide-y divide-slate-800 max-h-[520px] overflow-y-auto">
-                    {designTemplates.map((tpl) => (
-                      <div key={tpl.id} className="py-3 flex flex-wrap items-center justify-between gap-3">
-                        <div className="flex items-center gap-3 min-w-0">
-                          <div
-                            className="w-10 h-10 rounded-lg border border-slate-700 shrink-0"
-                            style={{ backgroundColor: tpl.backgroundColor }}
-                          />
-                          <div className="min-w-0">
-                            <p className="font-bold text-white truncate">{tpl.title}</p>
-                            <p className="text-slate-400">
-                              {tpl.category} • {tpl.width}×{tpl.height}
-                            </p>
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <button
-                            onClick={() => {
-                              store.saveDesignTemplate({ ...tpl, enabled: !tpl.enabled });
-                              setDesignTemplates(store.getDesignTemplates(true));
-                              showToast(`Template ${!tpl.enabled ? 'enabled' : 'disabled'}.`);
-                            }}
-                            className={`px-3 py-1 rounded-lg font-bold ${
-                              tpl.enabled
-                                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                                : 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
-                            }`}
-                          >
-                            {tpl.enabled ? 'Enabled' : 'Disabled'}
-                          </button>
-                          {tpl.id.startsWith('dtpl_custom_') && (
-                            <button
-                              onClick={() => {
-                                store.deleteDesignTemplate(tpl.id);
-                                setDesignTemplates(store.getDesignTemplates(true));
-                                showToast('Custom template deleted.');
-                              }}
-                              className="p-1.5 rounded-lg bg-slate-800 text-rose-400 hover:bg-rose-950"
-                              title="Delete custom template"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            )}
-
             {/* 7C. STUDIO MODULES FEATURE TOGGLES */}
             {section === 'studios' && (
               <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4 text-xs">
@@ -1628,12 +1442,9 @@ WHERE lower(p.email) = lower('ramanwhitebanger@gmail.com');`);
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   {(
                     [
-                      { key: 'designStudio', label: 'Canva-Style Design Studio', desc: 'Fabric.js multi-page editor & PDF/PNG exports' },
-                      { key: 'videoStudio', label: 'CapCut-Style Video Studio', desc: '5-track timeline, stickers, LUTs & MP4/WebM export' },
-                      { key: 'voiceStudio', label: 'AI Voice & Music Studio', desc: 'Gemini Speech TTS, Multi-Speaker Dialogue, Lyria Music & Transcription' },
+                      { key: 'videoStudio', label: 'Video Editing Studio', desc: 'Multi-track timeline, stickers, LUTs & MP4/WebM export' },
                       { key: 'photoEditor', label: 'Photo Studio', desc: 'Canvas filters, crop, text & retouching' },
                       { key: 'aiTools', label: 'AI Tools Hub', desc: 'Image, Video, Audio & Content generation tools' },
-                      { key: 'aiAssistant', label: 'AI Creative Assistant', desc: 'Multi-step campaign planner & cross-studio pipeline' },
                     ] as const
                   ).map((mod) => {
                     const currentMap = adminSettings.enabledStudios || {

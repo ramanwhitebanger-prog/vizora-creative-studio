@@ -38,6 +38,7 @@ import {
   getRequestAuthHeaders,
   useVizoraStore,
 } from '../../lib/store';
+import { safeFetchJson } from '../../lib/http';
 
 interface PhotoEditorProps {
   initialProject?: PhotoProject | null;
@@ -630,7 +631,7 @@ export const PhotoEditor: React.FC<PhotoEditorProps> = ({
           ? 'Enhance lighting, clarity, color balance, dynamic range, and crisp studio detail while keeping the exact subject intact.'
           : aiEditPrompt.trim();
 
-      const resp = await fetch('/api/ai/image', {
+      const { ok, data, error } = await safeFetchJson('/api/ai/image', {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -645,8 +646,7 @@ export const PhotoEditor: React.FC<PhotoEditorProps> = ({
           requestId: generateRequestId(),
         }),
       });
-      const data = await resp.json();
-      if (typeof data.creditsBalance === 'number') {
+      if (typeof data?.creditsBalance === 'number') {
         store.syncCreditsFromServer(
           data.creditsBalance,
           data.refunded ? 'refund' : 'deduction',
@@ -655,9 +655,9 @@ export const PhotoEditor: React.FC<PhotoEditorProps> = ({
           data.refunded ? data.error : `Completed ${toolName}`
         );
       }
-      if (data.historyItem) store.addGenerationHistory(data.historyItem);
-      if (!resp.ok || !data.success || !data.imageUrl) {
-        throw new Error(data.error || 'AI photo processing failed.');
+      if (data?.historyItem) store.addGenerationHistory(data.historyItem);
+      if (!ok || !data?.success || !data?.imageUrl) {
+        throw new Error(data?.error || error || 'AI photo processing failed.');
       }
 
       setImageUrl(data.imageUrl);

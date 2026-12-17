@@ -31,7 +31,6 @@ import {
   KeyRound,
   ArrowLeftRight,
   X,
-  Camera,
   Sticker,
   PauseCircle,
   Gauge,
@@ -600,48 +599,6 @@ export const VideoEditor: React.FC<VideoEditorProps> = ({ initialProject, onNavi
     }
   };
 
-  const handleCaptureFrameToDesign = () => {
-    const vid = videoRef.current;
-    if (!vid) return;
-    try {
-      const c = document.createElement('canvas');
-      c.width = vid.videoWidth || 1280;
-      c.height = vid.videoHeight || 720;
-      const ctx = c.getContext('2d');
-      if (!ctx) return;
-      ctx.filter = computeCanvasFilterString();
-      ctx.drawImage(vid, 0, 0, c.width, c.height);
-      const dataUrl = c.toDataURL('image/png');
-      const title = `${projectTitle} Frame (${currentTime.toFixed(1)}s)`;
-      store.addMediaItem({
-        title,
-        mediaType: 'image',
-        sourceStudio: 'video',
-        fileFormat: 'png',
-        url: dataUrl,
-        thumbnailUrl: dataUrl,
-        sizeMB: 0.9,
-        width: c.width,
-        height: c.height,
-        tags: ['video-frame'],
-      });
-      store.setStudioHandoff({
-        targetStudio: 'design',
-        kind: 'video-frame',
-        title,
-        url: dataUrl,
-        thumbnailUrl: dataUrl,
-      });
-      if (onNavigate) {
-        onNavigate('design-studio');
-      } else {
-        showNotify('Frame captured & saved to Shared Media Library!');
-      }
-    } catch {
-      showNotify('Cross-origin video frame capture blocked; upload local clip for full frame export.');
-    }
-  };
-
   const handleFreezeFrame = () => {
     const vid = videoRef.current;
     if (!vid) return;
@@ -1000,8 +957,15 @@ export const VideoEditor: React.FC<VideoEditorProps> = ({ initialProject, onNavi
       });
       if (!ok || !data?.success) {
         if (typeof data?.creditsBalance === 'number') {
-          store.syncCreditsFromServer(data.creditsBalance);
+          store.syncCreditsFromServer(
+            data.creditsBalance,
+            data.refunded ? 'refund' : undefined,
+            'AI Video Auto Captions',
+            data.refunded ? 0 : undefined,
+            data.error
+          );
         }
+        if (data?.historyItem) store.addGenerationHistory(data.historyItem);
         showNotify(data?.error || error || 'AI Caption API unavailable; credits refunded.');
         setIsGeneratingCaptions(false);
         return;
@@ -1084,8 +1048,15 @@ export const VideoEditor: React.FC<VideoEditorProps> = ({ initialProject, onNavi
 
       if (!ok || !data?.success) {
         if (typeof data?.creditsBalance === 'number') {
-          store.syncCreditsFromServer(data.creditsBalance);
+          store.syncCreditsFromServer(
+            data.creditsBalance,
+            data.refunded ? 'refund' : undefined,
+            'AI Video Clip',
+            data.refunded ? 0 : undefined,
+            data.error
+          );
         }
+        if (data?.historyItem) store.addGenerationHistory(data.historyItem);
         setAiVideoError(data?.error || error || 'AI Video generation failed.');
         setIsGeneratingVideo(false);
         setAiVideoStatus(null);
@@ -1700,15 +1671,6 @@ export const VideoEditor: React.FC<VideoEditorProps> = ({ initialProject, onNavi
           </button>
 
           <button
-            onClick={handleCaptureFrameToDesign}
-            className="px-3 py-2 rounded-xl bg-indigo-600/20 hover:bg-indigo-600/30 border border-indigo-500/40 text-indigo-300 text-xs font-bold flex items-center gap-1.5"
-            title="Capture current frame & open in Canva Design Studio"
-          >
-            <Camera className="w-3.5 h-3.5" />
-            Frame → Design Studio
-          </button>
-
-          <button
             onClick={handleSaveProject}
             className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-xs font-bold flex items-center gap-1.5"
           >
@@ -1929,18 +1891,12 @@ export const VideoEditor: React.FC<VideoEditorProps> = ({ initialProject, onNavi
                   </div>
                 )}
 
-                {/* Shared Media Library Quick Insert */}
+                {/* Media Clips Quick Insert */}
                 <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 space-y-2">
                   <div className="flex items-center justify-between text-[11px]">
                     <span className="font-bold text-slate-200 flex items-center gap-1">
-                      <FolderOpen className="w-3.5 h-3.5 text-blue-400" /> Shared Media Library
+                      <FolderOpen className="w-3.5 h-3.5 text-blue-400" /> Media Clips Quick Insert
                     </span>
-                    <button
-                      onClick={() => onNavigate?.('design-studio')}
-                      className="text-purple-400 hover:underline font-semibold"
-                    >
-                      Open Design Studio
-                    </button>
                   </div>
                   <div className="grid grid-cols-2 gap-1.5 max-h-36 overflow-y-auto">
                     {store.getMediaLibrary('all').slice(0, 8).map((item) => (
@@ -2296,14 +2252,6 @@ export const VideoEditor: React.FC<VideoEditorProps> = ({ initialProject, onNavi
                     </button>
                   ))}
                 </div>
-                <div className="pt-2 border-t border-slate-800">
-                  <button
-                    onClick={() => onNavigate?.('design-studio')}
-                    className="w-full py-2 rounded-xl bg-purple-600/20 border border-purple-500/40 text-purple-300 font-bold"
-                  >
-                    Create Custom Sticker in Design Studio →
-                  </button>
-                </div>
               </div>
             )}
 
@@ -2311,14 +2259,8 @@ export const VideoEditor: React.FC<VideoEditorProps> = ({ initialProject, onNavi
               <div className="space-y-3 text-xs">
                 <div className="flex items-center justify-between">
                   <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 block">
-                    Audio & AI Voice Studio Sync
+                    Audio Tracks &amp; Voiceover
                   </span>
-                  <button
-                    onClick={() => onNavigate?.('voice-studio')}
-                    className="text-[11px] text-purple-400 hover:underline font-semibold"
-                  >
-                    Generate Voice/SFX →
-                  </button>
                 </div>
 
                 <div className="grid grid-cols-2 gap-2">

@@ -15,11 +15,6 @@ import {
   HelpCircle,
   Coins,
   UserPlus,
-  Palette,
-  AudioWaveform,
-  Bot,
-  FolderOpen,
-  ChevronDown,
 } from 'lucide-react';
 import { useVizoraStore } from '../../lib/store';
 import { VIZORA_LOGO_URL } from '../../lib/constants';
@@ -40,24 +35,16 @@ export const Navbar: React.FC<NavbarProps> = ({
   const { user, currentPlan, store } = useVizoraStore();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [userDropdownOpen, setUserDropdownOpen] = useState(false);
-  const [moreOpen, setMoreOpen] = useState(false);
 
   const navLinks = [
     { id: 'home', label: 'Home' },
-    { id: 'design-studio', label: 'Design', icon: Palette },
-    { id: 'video-editor', label: 'Video', icon: Video },
-    { id: 'voice-studio', label: 'AI Voice', icon: AudioWaveform },
-    { id: 'photo-editor', label: 'Photo', icon: ImageIcon },
+    { id: 'video-editor', label: 'Video Editor', icon: Video },
+    { id: 'photo-editor', label: 'Photo Editor', icon: ImageIcon },
+    { id: 'audio-editor', label: 'Audio Editor', icon: Mic },
     { id: 'ai-tools', label: 'AI Tools', icon: Wand2, highlight: true },
-    { id: 'ai-assistant', label: 'Assistant', icon: Bot },
     { id: 'pricing', label: 'Pricing', icon: Tag },
-  ];
-
-  const extraLinks = [
-    { id: 'media-library', label: 'Media Library', icon: FolderOpen },
-    { id: 'audio-editor', label: 'Audio Waveform Editor', icon: Mic },
-    { id: 'about', label: 'About Us', icon: ShieldAlert },
-    { id: 'contact', label: 'Contact & Support', icon: HelpCircle },
+    { id: 'about', label: 'About', icon: ShieldAlert },
+    { id: 'contact', label: 'Contact', icon: HelpCircle },
   ];
 
   return (
@@ -91,11 +78,8 @@ export const Navbar: React.FC<NavbarProps> = ({
               return (
                 <button
                   key={item.id}
-                  onClick={() => {
-                    setMoreOpen(false);
-                    onNavigate(item.id);
-                  }}
-                  className={`px-2 py-1.5 rounded-lg text-xs font-semibold transition-all flex items-center gap-1 whitespace-nowrap shrink-0 ${
+                  onClick={() => onNavigate(item.id)}
+                  className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-all flex items-center gap-1 whitespace-nowrap shrink-0 ${
                     isActive
                       ? 'bg-blue-50 text-blue-700 shadow-xs'
                       : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/80'
@@ -106,41 +90,6 @@ export const Navbar: React.FC<NavbarProps> = ({
                 </button>
               );
             })}
-
-            <div className="relative">
-              <button
-                onClick={() => setMoreOpen((v) => !v)}
-                className={`px-2 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1 whitespace-nowrap ${
-                  extraLinks.some((e) => e.id === currentTab)
-                    ? 'bg-blue-50 text-blue-700'
-                    : 'text-slate-600 hover:bg-slate-100'
-                }`}
-              >
-                More <ChevronDown className="w-3.5 h-3.5" />
-              </button>
-              {moreOpen && (
-                <div className="absolute left-0 mt-2 w-52 bg-white rounded-xl shadow-xl border border-slate-200 py-1.5 z-50">
-                  {extraLinks.map((ex) => {
-                    const ExIcon = ex.icon;
-                    return (
-                      <button
-                        key={ex.id}
-                        onClick={() => {
-                          onNavigate(ex.id);
-                          setMoreOpen(false);
-                        }}
-                        className={`w-full text-left px-3.5 py-2 text-xs font-semibold flex items-center gap-2 hover:bg-slate-50 ${
-                          currentTab === ex.id ? 'text-blue-700 bg-blue-50/50' : 'text-slate-700'
-                        }`}
-                      >
-                        <ExIcon className="w-3.5 h-3.5 text-slate-500" />
-                        {ex.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
           </nav>
 
           {/* Right Action Icons & Auth */}
@@ -287,7 +236,7 @@ export const Navbar: React.FC<NavbarProps> = ({
               className="h-11 w-auto object-contain vizora-logo-hover-glow"
             />
           </div>
-          {[...navLinks, ...extraLinks].map((item) => {
+          {navLinks.map((item) => {
             const Icon = item.icon;
             return (
               <button

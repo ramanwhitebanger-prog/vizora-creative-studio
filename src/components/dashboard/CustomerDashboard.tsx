@@ -33,11 +33,7 @@ import {
   AlertCircle,
   Sparkles,
   ExternalLink,
-  Palette,
-  AudioWaveform,
-  Bot,
   Copy,
-  Layers,
   Package,
 } from 'lucide-react';
 import {
@@ -64,8 +60,6 @@ import {
 } from '../../lib/supabaseData';
 import { safeFetchJson } from '../../lib/http';
 import { AIToolsStudio } from '../ai/AIToolsStudio';
-import { SharedMediaLibrary } from '../media/SharedMediaLibrary';
-import { VizoraAIAudioStudio } from '../audio/VizoraAIAudioStudio';
 
 type SidebarSection =
   | 'overview'
@@ -75,7 +69,6 @@ type SidebarSection =
   | 'content-studio'
   | 'projects'
   | 'orders'
-  | 'media-library'
   | 'downloads'
   | 'history'
   | 'templates'
@@ -266,7 +259,6 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
     { id: 'content-studio', label: 'AI Content Studio', icon: FileText },
     { id: 'projects', label: 'My Projects', icon: FolderOpen, badge: allProjects.length },
     { id: 'orders', label: 'My Orders', icon: Package, badge: orders.length },
-    { id: 'media-library', label: 'Media Library', icon: Layers },
     { id: 'downloads', label: 'My Downloads & Files', icon: Download, badge: exportedFiles.length + cloudMediaFiles.length },
     { id: 'history', label: 'Generation History', icon: History, badge: generationHistory.length },
     { id: 'templates', label: 'Saved Templates', icon: Bookmark },
@@ -715,25 +707,11 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <button
-                      onClick={() => onNavigate?.('design-studio')}
-                      className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center gap-1.5"
-                    >
-                      <Palette className="w-3.5 h-3.5" />
-                      Design Studio
-                    </button>
-                    <button
                       onClick={() => onOpenEditor('video')}
                       className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1.5"
                     >
                       <Video className="w-3.5 h-3.5" />
                       Video Studio
-                    </button>
-                    <button
-                      onClick={() => onNavigate?.('voice-studio')}
-                      className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5"
-                    >
-                      <AudioWaveform className="w-3.5 h-3.5" />
-                      AI Voice Studio
                     </button>
                     <button
                       onClick={() => onOpenEditor('photo')}
@@ -743,11 +721,18 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                       Photo Studio
                     </button>
                     <button
-                      onClick={() => onNavigate?.('ai-assistant')}
+                      onClick={() => onOpenEditor('audio')}
+                      className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5"
+                    >
+                      <Mic className="w-3.5 h-3.5" />
+                      Audio Editor
+                    </button>
+                    <button
+                      onClick={() => onNavigate?.('ai-tools')}
                       className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold flex items-center gap-1.5"
                     >
-                      <Bot className="w-3.5 h-3.5" />
-                      AI Assistant
+                      <Sparkles className="w-3.5 h-3.5" />
+                      AI Tools
                     </button>
                   </div>
                 </div>
@@ -1067,13 +1052,6 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <button
-                      onClick={() => onNavigate?.('design-studio')}
-                      className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center gap-1.5"
-                    >
-                      <Palette className="w-3.5 h-3.5" />
-                      Open Design Studio
-                    </button>
-                    <button
                       onClick={() => onOpenEditor('photo')}
                       className="px-3.5 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold flex items-center gap-1.5"
                     >
@@ -1126,31 +1104,17 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
             )}
 
             {section === 'audio-studio' && (
-              <div className="space-y-6">
+              <div className="space-y-4">
                 <div className="bg-white rounded-2xl border border-slate-200 p-4 flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <h2 className="text-base font-black text-slate-900 font-['Space_Grotesk']">
                       AI Audio &amp; Voiceover Studio
                     </h2>
                     <p className="text-xs text-slate-500">
-                      Generate Hindi/English/Hinglish studio voices, ad scripts, MP3 downloads, or edit waveforms.
+                      Generate AI voiceovers, enhance speech, or edit audio tracks on our interactive waveform canvas.
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      onClick={() => onNavigate?.('ai-audio-studio')}
-                      className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-blue-600 via-purple-600 to-pink-600 hover:opacity-95 text-white text-xs font-bold flex items-center gap-1.5"
-                    >
-                      <Mic className="w-3.5 h-3.5" />
-                      Fullscreen AI Audio Studio
-                    </button>
-                    <button
-                      onClick={() => onNavigate?.('voice-studio')}
-                      className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center gap-1.5"
-                    >
-                      <AudioWaveform className="w-3.5 h-3.5" />
-                      Open AI Voice Studio
-                    </button>
                     <button
                       onClick={() => onOpenEditor('audio')}
                       className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5"
@@ -1160,7 +1124,6 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                     </button>
                   </div>
                 </div>
-                <VizoraAIAudioStudio onNavigate={onNavigate} />
                 <AIToolsStudio
                   compactHeader
                   initialCategory="audio"
@@ -1507,14 +1470,6 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
               </div>
             )}
 
-            {/* ==================== 6C. SHARED MEDIA LIBRARY ==================== */}
-            {section === 'media-library' && (
-              <SharedMediaLibrary
-                onNavigate={onNavigate}
-                onOpenInPhotoEditor={(url) => onOpenEditor('photo', undefined, { imageUrl: url })}
-              />
-            )}
-
             {/* ==================== 6D. MY DOWNLOADS, EXPORTS & CLOUD STORAGE FILES ==================== */}
             {section === 'downloads' && (
               <div className="space-y-4">
@@ -1540,17 +1495,11 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                           onChange={handleCloudFileUpload}
                         />
                       </label>
-                      <button
-                        onClick={() => setSection('media-library')}
-                        className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold"
-                      >
-                        Open Media Library
-                      </button>
                     </div>
                   </div>
                   {exportedFiles.length === 0 ? (
                     <p className="text-xs text-slate-400 py-8 text-center">
-                      No exported files yet. Export from Design, Video, Photo, or AI Voice Studios to save files here.
+                      No exported files yet. Export from Video, Photo, Audio, or AI Studios to save files here.
                     </p>
                   ) : (
                     <div className="divide-y divide-slate-100">
@@ -1607,7 +1556,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                   </div>
                   {cloudMediaFiles.length === 0 ? (
                     <p className="text-xs text-slate-400 py-6 text-center">
-                      No cloud files uploaded yet. Use "Upload to Cloud Storage" above or upload in Shared Media Library.
+                      No cloud files uploaded yet. Use "Upload to Cloud Storage" above to save files to Supabase Storage.
                     </p>
                   ) : (
                     <div className="divide-y divide-slate-100 text-xs">

@@ -67,26 +67,10 @@ export const Footer: React.FC<FooterProps> = ({ onNavigate }) => {
             <ul className="space-y-2.5 text-sm">
               <li>
                 <button
-                  onClick={() => onNavigate('design-studio')}
-                  className="hover:text-blue-400 transition-colors"
-                >
-                  Canva Design Studio
-                </button>
-              </li>
-              <li>
-                <button
                   onClick={() => onNavigate('video-editor')}
                   className="hover:text-blue-400 transition-colors"
                 >
-                  CapCut Video Studio
-                </button>
-              </li>
-              <li>
-                <button
-                  onClick={() => onNavigate('voice-studio')}
-                  className="hover:text-purple-400 transition-colors"
-                >
-                  AI Voice & Music Studio
+                  Video Timeline Editor
                 </button>
               </li>
               <li>
@@ -94,23 +78,31 @@ export const Footer: React.FC<FooterProps> = ({ onNavigate }) => {
                   onClick={() => onNavigate('photo-editor')}
                   className="hover:text-blue-400 transition-colors"
                 >
-                  Photoshop-Style Photo Studio
+                  Canvas Photo Editor
                 </button>
               </li>
               <li>
                 <button
-                  onClick={() => onNavigate('media-library')}
+                  onClick={() => onNavigate('audio-editor')}
                   className="hover:text-blue-400 transition-colors"
                 >
-                  Shared Media Library
+                  Audio &amp; Waveform Editor
                 </button>
               </li>
               <li>
                 <button
-                  onClick={() => onNavigate('ai-assistant')}
-                  className="hover:text-purple-400 transition-colors flex items-center gap-1.5 font-semibold text-purple-300"
+                  onClick={() => onNavigate('ai-tools')}
+                  className="hover:text-purple-400 transition-colors"
                 >
-                  AI Creative Assistant
+                  AI Creative Tools
+                </button>
+              </li>
+              <li>
+                <button
+                  onClick={() => onNavigate('dashboard')}
+                  className="hover:text-blue-400 transition-colors"
+                >
+                  Customer Dashboard
                 </button>
               </li>
             </ul>
