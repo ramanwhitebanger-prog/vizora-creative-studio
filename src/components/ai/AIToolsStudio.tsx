@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Wand2,
   Sparkles,
@@ -19,6 +19,11 @@ import {
   ExternalLink,
   ShieldAlert,
   Film,
+  Music,
+  Play,
+  Pause,
+  Square,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { AIProject, AspectRatio, ProjectType } from '../../types';
 import {
@@ -28,6 +33,14 @@ import {
   useVizoraStore,
 } from '../../lib/store';
 import { safeFetchJson } from '../../lib/http';
+import {
+  AudioOutputFormat,
+  LYRIA_MODELS,
+  MUSIC_PRESETS,
+  VIZORA_20_VOICE_ACTORS,
+  VOICE_DELIVERY_STYLES,
+  VoiceActorProfile,
+} from '../../lib/voiceCatalog';
 
 interface AIToolsStudioProps {
   initialCategory?: 'image' | 'video' | 'audio' | 'content';
@@ -37,22 +50,6 @@ interface AIToolsStudioProps {
   onOpenInEditor?: (type: ProjectType, payload?: any) => void;
   onNavigate?: (tab: string) => void;
 }
-
-const VOICE_OPTIONS = [
-  { id: 'Kore', label: 'Kore (Female • Clear Studio)' },
-  { id: 'Zephyr', label: 'Zephyr (Female • Warm Conversational)' },
-  { id: 'Puck', label: 'Puck (Male • Energetic Creator)' },
-  { id: 'Charon', label: 'Charon (Male • Deep Narrator)' },
-  { id: 'Fenrir', label: 'Fenrir (Male • Documentary)' },
-];
-
-const VOICE_STYLES = [
-  'Friendly, articulate studio narrator',
-  'Energetic YouTube & Reels creator',
-  'Calm documentary & educational tone',
-  'Persuasive commercial advertisement voice',
-  'Warm podcast host storytelling',
-];
 
 export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
   initialCategory,
@@ -72,8 +69,54 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
   const [language, setLanguage] = useState<string>('English');
   const [context, setContext] = useState<string>('');
   const [aspectRatio, setAspectRatio] = useState<AspectRatio>('1:1');
-  const [voiceName, setVoiceName] = useState<string>('Kore');
-  const [voiceStyle, setVoiceStyle] = useState<string>(VOICE_STYLES[0]);
+
+  // Upgraded 20-Voice TTS Actor State (10 Male + 10 Female)
+  const [voiceActors, setVoiceActors] = useState<VoiceActorProfile[]>(VIZORA_20_VOICE_ACTORS);
+  const [voicesMeta, setVoicesMeta] = useState<{
+    source: string;
+    apiAvailableCount: number;
+    warning?: string;
+  }>({ source: 'catalog_loading', apiAvailableCount: 0 });
+  const [selectedVoiceProfileId, setSelectedVoiceProfileId] = useState<string>(
+    VIZORA_20_VOICE_ACTORS[0].id
+  );
+  const [voiceStyleId, setVoiceStyleId] = useState<string>(VOICE_DELIVERY_STYLES[0].id);
+  const [speechSpeed, setSpeechSpeed] = useState<number>(1.0);
+  const [pitchSemitones, setPitchSemitones] = useState<number>(0);
+  const [speechVolume, setSpeechVolume] = useState<number>(1.0);
+  const [audioOutputFormat, setAudioOutputFormat] = useState<AudioOutputFormat>('mp3');
+  const [previewLoadingId, setPreviewLoadingId] = useState<string | null>(null);
+  const [previewPlayingId, setPreviewPlayingId] = useState<string | null>(null);
+  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [previewEngineLabel, setPreviewEngineLabel] = useState<string | null>(null);
+  const [voiceDropdownOpen, setVoiceDropdownOpen] = useState<boolean>(false);
+
+  // Circuit breaker & Tier 2 / Tier 3 Fallback status
+  const [geminiCircuit, setGeminiCircuit] = useState<{
+    open: boolean;
+    openUntil: string | null;
+    remainingSeconds: number;
+    category: string | null;
+    reason: string | null;
+  } | null>(null);
+  const [alternativeProviders, setAlternativeProviders] = useState<string[]>([]);
+  const [browserFallbackRecommended, setBrowserFallbackRecommended] = useState<boolean>(false);
+
+  // Tier 3 Browser Speech Synthesis state (free, zero credits, never claimed as Studio AI)
+  const [browserSupported, setBrowserSupported] = useState<boolean>(false);
+  const [browserVoices, setBrowserVoices] = useState<SpeechSynthesisVoice[]>([]);
+  const [browserSpeakingId, setBrowserSpeakingId] = useState<string | null>(null);
+  const [browserPaused, setBrowserPaused] = useState<boolean>(false);
+  const [browserVoiceLabel, setBrowserVoiceLabel] = useState<string | null>(null);
+
+  // Generated audio player controls
+  const generatedAudioRef = useRef<HTMLAudioElement | null>(null);
+  const [isGeneratedPlaying, setIsGeneratedPlaying] = useState<boolean>(false);
+
+  // Upgraded Lyria Music State
+  const [musicPresetId, setMusicPresetId] = useState<string>(MUSIC_PRESETS[0].id);
+  const [lyriaModelId, setLyriaModelId] = useState<string>(LYRIA_MODELS[0].id);
 
   // Uploaded media for Image-to-Image / BG removal / Audio transcription
   const [uploadedImageBase64, setUploadedImageBase64] = useState<string | null>(null);
@@ -83,15 +126,292 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
   const [uploadedFileName, setUploadedFileName] = useState<string>('');
 
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
+  const inFlightRef = useRef<boolean>(false);
   const [outputResult, setOutputResult] = useState<string | null>(null);
   const [outputSrt, setOutputSrt] = useState<string | null>(null);
   const [outputAudioUrl, setOutputAudioUrl] = useState<string | null>(null);
+  const [outputAudioDownloadUrl, setOutputAudioDownloadUrl] = useState<string | null>(null);
+  const [outputAudioMeta, setOutputAudioMeta] = useState<{
+    actorName?: string;
+    styleLabel?: string;
+    model?: string;
+    engineUsed?: string;
+    engineLabel?: string;
+    format?: AudioOutputFormat;
+    durationSec?: number | null;
+    language?: string;
+    presetLabel?: string;
+    creditStatus?: string;
+    fallbackUsed?: boolean;
+  } | null>(null);
   const [outputImageUrl, setOutputImageUrl] = useState<string | null>(null);
   const [outputVideoUrl, setOutputVideoUrl] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [errorStatus, setErrorStatus] = useState<string | null>(null);
+  const [errorDiagnostic, setErrorDiagnostic] = useState<string | null>(null);
   const [notification, setNotification] = useState<string | null>(null);
   const [copied, setCopied] = useState<boolean>(false);
+
+  const selectedVoiceActor = useMemo(
+    () =>
+      voiceActors.find((v) => v.id === selectedVoiceProfileId) ||
+      VIZORA_20_VOICE_ACTORS[0],
+    [voiceActors, selectedVoiceProfileId]
+  );
+
+  const maleVoiceActors = useMemo(
+    () => voiceActors.filter((v) => v.gender === 'male'),
+    [voiceActors]
+  );
+  const femaleVoiceActors = useMemo(
+    () => voiceActors.filter((v) => v.gender === 'female'),
+    [voiceActors]
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const { ok, data } = await safeFetchJson('/api/audio/voices');
+      if (!cancelled && ok && data?.success && Array.isArray(data.voices)) {
+        setVoiceActors(data.voices);
+        setVoicesMeta({
+          source: data.source || 'google_v1beta_voices',
+          apiAvailableCount: Number(data.apiAvailableCount || 0),
+          warning: data.warning,
+        });
+        if (data.geminiCircuit) setGeminiCircuit(data.geminiCircuit);
+        if (Array.isArray(data.alternativeProviders)) {
+          setAlternativeProviders(data.alternativeProviders);
+        }
+      }
+    })();
+
+    // Initialize Tier 3 Browser Speech Synthesis voices (works on desktop & Android mobile)
+    const synth = typeof window !== 'undefined' ? window.speechSynthesis : undefined;
+    if (synth) {
+      setBrowserSupported(true);
+      const loadVoices = () => {
+        try {
+          setBrowserVoices(synth.getVoices());
+        } catch {
+          setBrowserVoices([]);
+        }
+      };
+      loadVoices();
+      synth.addEventListener?.('voiceschanged', loadVoices);
+      return () => {
+        cancelled = true;
+        synth.removeEventListener?.('voiceschanged', loadVoices);
+        try {
+          synth.cancel();
+        } catch {
+          // ignore
+        }
+        if (previewAudioRef.current) {
+          previewAudioRef.current.pause();
+          previewAudioRef.current = null;
+        }
+      };
+    }
+
+    return () => {
+      cancelled = true;
+      if (previewAudioRef.current) {
+        previewAudioRef.current.pause();
+        previewAudioRef.current = null;
+      }
+    };
+  }, []);
+
+  // Keep generated HTMLAudioElement volume synced with the volume slider
+  useEffect(() => {
+    if (generatedAudioRef.current) {
+      generatedAudioRef.current.volume = Math.min(1, Math.max(0, speechVolume));
+    }
+  }, [speechVolume, outputAudioUrl]);
+
+  const stopBrowserSpeech = () => {
+    if (typeof window !== 'undefined' && window.speechSynthesis) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // ignore
+      }
+    }
+    setBrowserSpeakingId(null);
+    setBrowserPaused(false);
+  };
+
+  const togglePauseBrowserSpeech = () => {
+    if (typeof window === 'undefined' || !window.speechSynthesis) return;
+    const synth = window.speechSynthesis;
+    if (browserPaused) {
+      synth.resume();
+      setBrowserPaused(false);
+    } else {
+      synth.pause();
+      setBrowserPaused(true);
+    }
+  };
+
+  const pickBrowserVoice = (gender: 'male' | 'female', lang: string): SpeechSynthesisVoice | undefined => {
+    const list =
+      browserVoices.length > 0
+        ? browserVoices
+        : typeof window !== 'undefined' && window.speechSynthesis
+        ? window.speechSynthesis.getVoices()
+        : [];
+    if (list.length === 0) return undefined;
+
+    const lowerLang = lang.toLowerCase();
+    const targetPrefixes =
+      lowerLang.includes('hindi') || lowerLang.includes('hinglish')
+        ? ['hi-in', 'hi', 'en-in', 'en-']
+        : ['en-in', 'en-us', 'en-gb', 'en'];
+
+    const femaleHints = ['female', 'woman', 'samantha', 'victoria', 'zira', 'hazel', 'heera', 'swara', 'neerja', 'kalpana', 'aditi', 'raveena', 'veena', 'google हिन्दी'];
+    const maleHints = ['male', 'man', 'david', 'mark', 'daniel', 'rishi', 'prabhat', 'hemant', 'madhur', 'george', 'alex', 'fred'];
+    const hints = gender === 'female' ? femaleHints : maleHints;
+
+    for (const prefix of targetPrefixes) {
+      const langMatches = list.filter((v) => v.lang.toLowerCase().startsWith(prefix));
+      if (langMatches.length === 0) continue;
+      const genderMatch = langMatches.find((v) =>
+        hints.some((h) => v.name.toLowerCase().includes(h))
+      );
+      if (genderMatch) return genderMatch;
+      return langMatches[0];
+    }
+    return list.find((v) => hints.some((h) => v.name.toLowerCase().includes(h))) || list[0];
+  };
+
+  const speakWithBrowserVoice = (
+    textToSpeak: string,
+    actor: VoiceActorProfile,
+    speakingKey: string,
+    e?: React.MouseEvent
+  ) => {
+    if (e) e.stopPropagation();
+    if (typeof window === 'undefined' || !window.speechSynthesis) {
+      setPreviewError('Browser Speech Synthesis is not supported on this device.');
+      return;
+    }
+    if (browserSpeakingId === speakingKey) {
+      stopBrowserSpeech();
+      return;
+    }
+    stopPreviewAudio();
+    stopBrowserSpeech();
+    if (generatedAudioRef.current) {
+      generatedAudioRef.current.pause();
+    }
+
+    const clean = textToSpeak.trim() || actor.sampleText;
+    const utterance = new SpeechSynthesisUtterance(clean);
+    const chosen = pickBrowserVoice(actor.gender, language);
+    if (chosen) {
+      utterance.voice = chosen;
+      utterance.lang = chosen.lang;
+      setBrowserVoiceLabel(`${chosen.name} (${chosen.lang})`);
+    } else {
+      utterance.lang =
+        language === 'Hindi' || language === 'Hinglish' ? 'hi-IN' : 'en-IN';
+      setBrowserVoiceLabel(`Device Default (${utterance.lang})`);
+    }
+    // Map rate (0.5–1.75), pitch (-6..+6 semitones → 0.65..1.45), and volume (0..1)
+    utterance.rate = Math.min(2, Math.max(0.5, speechSpeed));
+    utterance.pitch = Math.min(1.5, Math.max(0.5, 1 + pitchSemitones * 0.065));
+    utterance.volume = Math.min(1, Math.max(0.1, speechVolume));
+
+    utterance.onend = () => {
+      setBrowserSpeakingId(null);
+      setBrowserPaused(false);
+    };
+    utterance.onerror = () => {
+      setBrowserSpeakingId(null);
+      setBrowserPaused(false);
+      setPreviewError('Device speech playback could not start.');
+    };
+
+    setPreviewError(null);
+    setBrowserSpeakingId(speakingKey);
+    setBrowserPaused(false);
+    window.speechSynthesis.speak(utterance);
+  };
+
+  const stopPreviewAudio = () => {
+    if (previewAudioRef.current) {
+      previewAudioRef.current.pause();
+      previewAudioRef.current.currentTime = 0;
+      previewAudioRef.current = null;
+    }
+    setPreviewPlayingId(null);
+  };
+
+  const handleToggleGeneratedPlayback = async () => {
+    const el = generatedAudioRef.current;
+    if (!el) return;
+    if (el.paused) {
+      stopBrowserSpeech();
+      stopPreviewAudio();
+      el.volume = Math.min(1, Math.max(0, speechVolume));
+      try {
+        await el.play();
+      } catch {
+        setErrorMsg('Audio playback was blocked by the browser. Tap the player controls directly.');
+      }
+    } else {
+      el.pause();
+    }
+  };
+
+  const handlePreviewVoice = async (actor: VoiceActorProfile, e?: React.MouseEvent) => {
+    if (e) e.stopPropagation();
+    if (previewPlayingId === actor.id) {
+      stopPreviewAudio();
+      return;
+    }
+    stopPreviewAudio();
+    stopBrowserSpeech();
+    setPreviewError(null);
+    setPreviewEngineLabel(null);
+    setPreviewLoadingId(actor.id);
+    try {
+      const { ok, data, error } = await safeFetchJson('/api/ai/tts/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          voiceProfileId: actor.id,
+          voice: actor.providerVoiceId,
+          language,
+          style: voiceStyleId,
+        }),
+      });
+      if (data?.circuit) setGeminiCircuit(data.circuit);
+      if (!ok || !data?.success || !data?.audioDataUrl) {
+        if (data?.fallbackRecommended === 'browser_speech_synthesis') {
+          setBrowserFallbackRecommended(true);
+        }
+        setPreviewError(data?.error || error || `Could not preview ${actor.displayName} via AI API.`);
+        return;
+      }
+      setPreviewEngineLabel(data.engineLabel || 'Gemini AI TTS');
+      const audio = new Audio(data.audioDataUrl);
+      audio.volume = Math.min(1, Math.max(0, speechVolume));
+      previewAudioRef.current = audio;
+      setPreviewPlayingId(actor.id);
+      audio.onended = () => setPreviewPlayingId(null);
+      audio.onerror = () => {
+        setPreviewPlayingId(null);
+        setPreviewError(`Browser could not play preview audio for ${actor.displayName}.`);
+      };
+      await audio.play();
+    } catch (err: any) {
+      setPreviewError(err?.message || 'Voice preview failed.');
+    } finally {
+      setPreviewLoadingId(null);
+    }
+  };
 
   useEffect(() => {
     if (initialCategory) setActiveCategory(initialCategory);
@@ -186,12 +506,20 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
       return;
     }
 
+    if (inFlightRef.current || isProcessing) return;
+    inFlightRef.current = true;
     setIsProcessing(true);
     setErrorMsg(null);
     setErrorStatus(null);
+    setErrorDiagnostic(null);
+    setBrowserFallbackRecommended(false);
+    setPreviewError(null);
+    setIsGeneratedPlaying(false);
     setOutputResult(null);
     setOutputSrt(null);
     setOutputAudioUrl(null);
+    setOutputAudioDownloadUrl(null);
+    setOutputAudioMeta(null);
     setOutputImageUrl(null);
     setOutputVideoUrl(null);
 
@@ -375,15 +703,19 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
         return;
       }
 
-      // 1c. AI Music (Lyria) Route
+      // 1c. AI Music (Lyria 4 / 3 Clip / 3 Pro / 3.5 via v1beta Interactions)
       if (toolId === 'ai_music_gen') {
+        const selectedPreset = MUSIC_PRESETS.find((p) => p.id === musicPresetId);
         const { ok, data, error } = await safeFetchJson('/api/ai/music', {
           method: 'POST',
           headers: authHeaders,
           body: JSON.stringify({
             ...baseAuthPayload,
             prompt,
-            mood: context || 'commercial',
+            mood: selectedPreset?.label || context || 'commercial',
+            presetId: musicPresetId,
+            model: lyriaModelId,
+            outputFormat: audioOutputFormat,
           }),
         });
         if (!ok || !data?.success) {
@@ -398,8 +730,10 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
           }
           if (data?.historyItem) store.addGenerationHistory(data.historyItem);
           setErrorStatus(data?.status || 'api_error');
+          setErrorDiagnostic(data?.adminDiagnostic || null);
           setErrorMsg(data?.error || error || 'AI Music generation failed.');
           setIsProcessing(false);
+          inFlightRef.current = false;
           return;
         }
         store.syncCreditsFromServer(
@@ -407,40 +741,66 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
           'deduction',
           currentToolObj.toolName,
           -data.creditsUsed,
-          `AI Music: ${prompt.slice(0, 32)}`
+          `AI Music (${data.model}): ${prompt.slice(0, 28)}`
         );
         setOutputAudioUrl(data.audioDataUrl);
-        setOutputResult(data.lyrics || 'Generated custom AI music soundtrack.');
+        setOutputAudioDownloadUrl(data.downloadUrl || data.audioDataUrl);
+        setOutputAudioMeta({
+          model: data.model,
+          format: data.format || audioOutputFormat,
+          durationSec: data.durationSec ?? null,
+          presetLabel: data.presetLabel || selectedPreset?.label,
+          creditStatus: data.bypassedCredits ? 'Admin Unlimited' : `${data.creditsUsed} credits deducted`,
+        });
+        setOutputResult(
+          data.lyrics ||
+            `Generated ${data.presetLabel || 'custom'} music track via ${data.model} (${(data.format || audioOutputFormat).toUpperCase()}).`
+        );
         store.addMediaItem({
-          title: `AI Music: ${prompt.slice(0, 26)}`,
+          title: `AI Music (${data.presetLabel || 'BGM'}): ${prompt.slice(0, 22)}`,
           mediaType: 'audio',
           sourceStudio: 'ai',
-          fileFormat: 'mp3',
+          fileFormat: data.format || audioOutputFormat,
           url: data.audioDataUrl,
-          sizeMB: 1.5,
-          tags: ['music', 'lyria'],
+          sizeMB: 1.8,
+          tags: ['music', 'lyria', musicPresetId],
         });
         if (data.historyItem) store.addGenerationHistory(data.historyItem);
-        setNotification(`Music track generated! ${data.creditsUsed} Credits deducted.`);
+        setNotification(
+          isAdminSession || data.creditsUsed === 0
+            ? 'Music track generated (Admin Unlimited Credits).'
+            : `Music track generated! ${data.creditsUsed} Credits deducted.`
+        );
         setIsProcessing(false);
+        inFlightRef.current = false;
         return;
       }
 
-      // 2. TTS Voiceover & Multi-Speaker Dialogue Route
+      // 2. TTS Voiceover & Multi-Speaker Dialogue Route (20 Verified Actors)
       if (toolId === 'ai_voice_gen' || toolId === 'ai_dialogue_gen') {
         const ttsMode = toolId === 'ai_dialogue_gen' ? 'dialogue' : 'single';
+        const selectedStyleObj = VOICE_DELIVERY_STYLES.find((s) => s.id === voiceStyleId);
         const { ok, data, error } = await safeFetchJson('/api/ai/tts', {
           method: 'POST',
           headers: authHeaders,
           body: JSON.stringify({
             ...baseAuthPayload,
             text: prompt,
-            voice: voiceName,
-            style: voiceStyle,
+            voice: selectedVoiceActor.providerVoiceId,
+            voiceProfileId: selectedVoiceActor.id,
+            style: voiceStyleId,
             language,
+            speed: speechSpeed,
+            pitchSemitones,
+            volume: speechVolume,
+            outputFormat: audioOutputFormat,
             mode: ttsMode,
           }),
         });
+        if (data?.circuit) setGeminiCircuit(data.circuit);
+        if (Array.isArray(data?.configuredAlternatives)) {
+          setAlternativeProviders(data.configuredAlternatives);
+        }
         if (!ok || !data?.success) {
           if (typeof data?.creditsBalance === 'number') {
             store.syncCreditsFromServer(
@@ -451,10 +811,15 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
               data.error
             );
           }
+          if (data?.fallbackRecommended === 'browser_speech_synthesis') {
+            setBrowserFallbackRecommended(true);
+          }
           if (data?.historyItem) store.addGenerationHistory(data.historyItem);
           setErrorStatus(data?.status || 'api_error');
+          setErrorDiagnostic(data?.adminDiagnostic || null);
           setErrorMsg(data?.error || error || 'Voice generation failed.');
           setIsProcessing(false);
+          inFlightRef.current = false;
           return;
         }
 
@@ -464,22 +829,35 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
           currentToolObj.toolName,
           -data.creditsUsed,
           ttsMode === 'dialogue'
-            ? `Dialogue (${language})`
-            : `TTS (${voiceName} • ${language})`
+            ? `Dialogue (${selectedVoiceActor.styleLabel} • ${language})`
+            : `TTS (${selectedVoiceActor.styleLabel} • ${language})`
         );
         setOutputAudioUrl(data.audioDataUrl);
+        setOutputAudioDownloadUrl(data.audioDataUrl);
+        setOutputAudioMeta({
+          actorName: `${data.voiceStyleLabel || selectedVoiceActor.styleLabel} (${data.voiceActorName || selectedVoiceActor.displayName})`,
+          styleLabel: selectedStyleObj?.label || voiceStyleId,
+          model: data.model,
+          engineUsed: data.engineUsed,
+          engineLabel: data.engineLabel || (data.engineUsed === 'gemini-tts' ? 'Gemini AI TTS (Studio Neural)' : data.engineUsed),
+          format: data.format || audioOutputFormat,
+          durationSec: data.durationSec ?? null,
+          language,
+          fallbackUsed: Boolean(data.fallbackUsed),
+          creditStatus: data.bypassedCredits ? 'Admin Unlimited' : `${data.creditsUsed} credits deducted`,
+        });
         setOutputResult(
           ttsMode === 'dialogue'
-            ? `Studio WAV multi-speaker dialogue generated (${language}).`
-            : `Studio WAV voiceover generated using ${voiceName} (${language}).`
+            ? `${(data.format || audioOutputFormat).toUpperCase()} multi-speaker dialogue generated via ${data.engineLabel || data.model} with ${selectedVoiceActor.styleLabel} (${selectedVoiceActor.displayName}, ${language}).`
+            : `${(data.format || audioOutputFormat).toUpperCase()} voiceover generated via ${data.engineLabel || data.model} with ${selectedVoiceActor.styleLabel} (${selectedVoiceActor.displayName}, ${language}, ${selectedStyleObj?.label || voiceStyleId}, ${speechSpeed.toFixed(2)}x, pitch ${pitchSemitones >= 0 ? '+' : ''}${pitchSemitones}st, volume ${Math.round(speechVolume * 100)}%).`
         );
         const aiProj: AIProject = {
           id: `proj_ai_${Date.now()}`,
           userId: user.id,
           title:
             ttsMode === 'dialogue'
-              ? `Dialogue: ${prompt.slice(0, 24)}`
-              : `Voiceover (${voiceName}): ${prompt.slice(0, 24)}`,
+              ? `Dialogue (${selectedVoiceActor.displayName}): ${prompt.slice(0, 22)}`
+              : `Voiceover (${selectedVoiceActor.displayName}): ${prompt.slice(0, 22)}`,
           type: 'ai',
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
@@ -493,8 +871,8 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
             language,
             outputResult:
               ttsMode === 'dialogue'
-                ? `Multi-Speaker Dialogue (${language})`
-                : `Voiceover (${voiceName})`,
+                ? `Multi-Speaker Dialogue (${selectedVoiceActor.displayName} • ${language})`
+                : `Voiceover (${selectedVoiceActor.displayName} — ${selectedVoiceActor.styleLabel})`,
             outputAudioUrl: data.audioDataUrl,
             creditsUsed: data.creditsUsed,
           },
@@ -504,10 +882,10 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
           title: aiProj.title,
           mediaType: 'audio',
           sourceStudio: 'ai',
-          fileFormat: 'wav',
+          fileFormat: data.format || audioOutputFormat,
           url: data.audioDataUrl,
           sizeMB: 1.2,
-          tags: ['tts', ttsMode, language.toLowerCase()],
+          tags: ['tts', ttsMode, language.toLowerCase(), selectedVoiceActor.displayName.toLowerCase()],
         });
         if (data.historyItem) store.addGenerationHistory({ ...data.historyItem, projectId: aiProj.id });
         setNotification(
@@ -516,6 +894,7 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
             : `Voice audio ready! ${data.creditsUsed} Credits deducted.`
         );
         setIsProcessing(false);
+        inFlightRef.current = false;
         return;
       }
 
@@ -754,6 +1133,7 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
       setErrorMsg(err?.message || 'Unable to reach AI processing server.');
     } finally {
       setIsProcessing(false);
+      inFlightRef.current = false;
     }
   };
 
@@ -921,32 +1301,102 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
             </div>
 
             {errorMsg && (
-              <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div className="flex items-start gap-2.5">
-                  {errorStatus === 'configuration_required' ? (
-                    <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
-                  ) : (
-                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />
-                  )}
-                  <div className="space-y-0.5">
-                    <p className="font-bold uppercase text-[10px] tracking-wider">
-                      {errorStatus === 'configuration_required'
-                        ? 'Configuration Required'
-                        : errorStatus === 'insufficient_credits'
-                        ? 'Subscription or Credits Required'
-                        : 'API Error • Credits Protected'}
-                    </p>
-                    <p>{errorMsg}</p>
+              <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs space-y-2.5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5">
+                    {errorStatus === 'configuration_required' || errorStatus === 'billing_required' ? (
+                      <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+                    ) : (
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />
+                    )}
+                    <div className="space-y-0.5">
+                      <p className="font-bold uppercase text-[10px] tracking-wider">
+                        {errorStatus === 'configuration_required'
+                          ? 'Configuration Required'
+                          : errorStatus === 'billing_required'
+                          ? 'Quota / Billing Required • Credits Refunded'
+                          : errorStatus === 'quota_cooldown'
+                          ? 'AI TTS Cooldown Active • Credits Protected'
+                          : errorStatus === 'insufficient_credits'
+                          ? 'Subscription or Credits Required'
+                          : 'API Error • Credits Protected'}
+                      </p>
+                      <p>{errorMsg}</p>
+                    </div>
                   </div>
+                  {!isAdminSession && user.aiCreditsBalance <= 0 && onNavigate && (
+                    <button
+                      type="button"
+                      onClick={() => onNavigate('pricing')}
+                      className="px-3.5 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs shrink-0"
+                    >
+                      Upgrade Plan / Buy Credits
+                    </button>
+                  )}
                 </div>
-                {!isAdminSession && user.aiCreditsBalance <= 0 && onNavigate && (
-                  <button
-                    type="button"
-                    onClick={() => onNavigate('pricing')}
-                    className="px-3.5 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs shrink-0"
-                  >
-                    Upgrade Plan / Buy Credits
-                  </button>
+                {(browserFallbackRecommended ||
+                  currentToolObj.toolId === 'ai_voice_gen' ||
+                  currentToolObj.toolId === 'ai_dialogue_gen') &&
+                  browserSupported && (
+                    <div className="p-3 rounded-lg bg-blue-50 border border-blue-200 text-blue-950 text-[11px] space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-bold">
+                          Free Instant Option: Browser Speech Synthesis (Basic Device Voice — Not Studio AI)
+                        </span>
+                        <span className="px-2 py-0.5 rounded bg-white border border-blue-200 text-blue-800 font-semibold text-[10px]">
+                          0 Credits • No MP3 Export
+                        </span>
+                      </div>
+                      <p className="text-blue-900/90 leading-snug">
+                        Plays your text immediately using your phone or computer&apos;s built-in voice engine. Quality is basic compared to server neural AI voices, and no credits are charged.
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={(e) =>
+                            speakWithBrowserVoice(prompt, selectedVoiceActor, '__fallback__', e)
+                          }
+                          className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs flex items-center gap-1.5"
+                        >
+                          {browserSpeakingId === '__fallback__' ? (
+                            <>
+                              <Square className="w-3 h-3 fill-current" />
+                              Stop Device Voice
+                            </>
+                          ) : (
+                            <>
+                              <Play className="w-3.5 h-3.5 fill-current" />
+                              Use Browser Voice
+                            </>
+                          )}
+                        </button>
+                        {browserSpeakingId === '__fallback__' && (
+                          <button
+                            type="button"
+                            onClick={togglePauseBrowserSpeech}
+                            className="px-3 py-1.5 rounded-lg bg-white border border-blue-300 text-blue-900 font-bold text-xs flex items-center gap-1.5"
+                          >
+                            {browserPaused ? (
+                              <>
+                                <Play className="w-3.5 h-3.5 fill-current" />
+                                Resume
+                              </>
+                            ) : (
+                              <>
+                                <Pause className="w-3.5 h-3.5" />
+                                Pause
+                              </>
+                            )}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                {errorDiagnostic && (
+                  <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-[11px] leading-relaxed">
+                    <span className="font-bold block mb-0.5">Diagnostic Details:</span>
+                    {errorDiagnostic}
+                  </div>
                 )}
               </div>
             )}
@@ -1019,93 +1469,532 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
             </div>
 
             {/* Dynamic Tool Parameters */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1 flex items-center gap-1">
-                  <Languages className="w-3.5 h-3.5 text-blue-600" />
-                  Target Language
-                </label>
-                <select
-                  value={language}
-                  onChange={(e) => setLanguage(e.target.value)}
-                  className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 bg-white"
-                >
-                  <option value="English">English</option>
-                  <option value="Hindi (हिंदी)">Hindi (हिंदी)</option>
-                  <option value="Hinglish (Conversational)">Hinglish (Conversational)</option>
-                  <option value="Hindi & English (Bilingual)">Hindi & English (Bilingual)</option>
-                </select>
+            {currentToolObj.toolId === 'ai_voice_gen' ||
+            currentToolObj.toolId === 'ai_dialogue_gen' ? (
+              <div className="space-y-4">
+                {/* 20 Verified AI Voice Actors Selector */}
+                <div className="space-y-1.5 relative">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
+                      <Mic className="w-3.5 h-3.5 text-purple-600" />
+                      {currentToolObj.toolId === 'ai_dialogue_gen'
+                        ? 'Primary Voice Actor (20 Verified Actors)'
+                        : 'Select AI Voice Actor (10 Male + 10 Female)'}
+                    </label>
+                    <span className="text-[11px] font-semibold text-slate-500">
+                      {voicesMeta.source === 'google_v1beta_voices'
+                        ? `${voicesMeta.apiAvailableCount}/20 Verified Live`
+                        : 'Google Voices Catalog'}
+                    </span>
+                  </div>
+
+                  {/* Selected Actor Card / Dropdown Trigger */}
+                  <div className="rounded-xl border border-slate-200 bg-white p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <button
+                      type="button"
+                      onClick={() => setVoiceDropdownOpen((o) => !o)}
+                      className="text-left flex-1 min-w-0"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-bold text-slate-900">
+                          {selectedVoiceActor.styleLabel}
+                        </span>
+                        <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-slate-100 text-slate-700">
+                          {selectedVoiceActor.displayName} •{' '}
+                          {selectedVoiceActor.gender === 'male' ? 'Male' : 'Female'}
+                        </span>
+                        <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-blue-50 text-blue-700">
+                          {selectedVoiceActor.pitch} pitch
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-500 mt-1 line-clamp-1">
+                        {selectedVoiceActor.personality} • Languages:{' '}
+                        {selectedVoiceActor.supportedLanguages.join(', ')}
+                      </p>
+                    </button>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={(e) => handlePreviewVoice(selectedVoiceActor, e)}
+                        disabled={previewLoadingId === selectedVoiceActor.id}
+                        className="px-3 py-1.5 rounded-lg bg-purple-50 hover:bg-purple-100 border border-purple-200 text-purple-700 text-xs font-bold flex items-center gap-1.5"
+                        title="Preview via AI Server Engine"
+                      >
+                        {previewLoadingId === selectedVoiceActor.id ? (
+                          <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                        ) : previewPlayingId === selectedVoiceActor.id ? (
+                          <Square className="w-3 h-3 fill-current" />
+                        ) : (
+                          <Play className="w-3.5 h-3.5 fill-current" />
+                        )}
+                        {previewPlayingId === selectedVoiceActor.id ? 'Stop AI' : 'AI Preview'}
+                      </button>
+                      {browserSupported && (
+                        <button
+                          type="button"
+                          onClick={(e) =>
+                            speakWithBrowserVoice(
+                              prompt.trim() || selectedVoiceActor.sampleText,
+                              selectedVoiceActor,
+                              `browser_${selectedVoiceActor.id}`,
+                              e
+                            )
+                          }
+                          className="px-3 py-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 border border-blue-200 text-blue-700 text-xs font-bold flex items-center gap-1.5"
+                          title="Free instant preview using your device's built-in voice (0 credits, basic quality)"
+                        >
+                          {browserSpeakingId === `browser_${selectedVoiceActor.id}` ? (
+                            <Square className="w-3 h-3 fill-current" />
+                          ) : (
+                            <Volume2 className="w-3.5 h-3.5" />
+                          )}
+                          {browserSpeakingId === `browser_${selectedVoiceActor.id}`
+                            ? 'Stop'
+                            : 'Browser Preview'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setVoiceDropdownOpen((o) => !o)}
+                        className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold"
+                      >
+                        {voiceDropdownOpen ? 'Close List' : 'Change Actor'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Active Engine & Circuit Status Bar */}
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5">
+                    <span className="font-bold text-slate-700">
+                      Voice: <span className="text-purple-700">{selectedVoiceActor.styleLabel}</span> ({selectedVoiceActor.displayName})
+                    </span>
+                    <span className="text-slate-300">|</span>
+                    <span
+                      className={`font-semibold ${
+                        geminiCircuit?.open ? 'text-amber-700' : 'text-emerald-700'
+                      }`}
+                    >
+                      {geminiCircuit?.open
+                        ? `Tier 1 Gemini TTS: Cooldown (${geminiCircuit.remainingSeconds}s)`
+                        : 'Tier 1: Gemini AI TTS Ready'}
+                    </span>
+                    {alternativeProviders.length > 0 && (
+                      <>
+                        <span className="text-slate-300">|</span>
+                        <span className="text-blue-700 font-semibold">
+                          Tier 2 Backup: {alternativeProviders.join(', ')}
+                        </span>
+                      </>
+                    )}
+                    {previewEngineLabel && (
+                      <>
+                        <span className="text-slate-300">|</span>
+                        <span className="text-purple-700 font-semibold">
+                          Last Preview: {previewEngineLabel}
+                        </span>
+                      </>
+                    )}
+                  </div>
+
+                  {/* Active Browser Speech Playback Banner (Honest Tier 3 Labeling) */}
+                  {browserSpeakingId && (
+                    <div className="p-2.5 rounded-lg bg-blue-50 border border-blue-200 text-blue-950 text-[11px] flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <span className="font-bold">
+                          Engine: Browser Speech Synthesis (Basic Device Voice — Not Studio AI)
+                        </span>
+                        {browserVoiceLabel && (
+                          <span className="block text-[10px] text-blue-800">
+                            Device voice: {browserVoiceLabel} • 0 credits used
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={togglePauseBrowserSpeech}
+                          className="px-2.5 py-1 rounded bg-white border border-blue-300 text-blue-900 font-bold text-[10px] flex items-center gap-1"
+                        >
+                          {browserPaused ? <Play className="w-3 h-3 fill-current" /> : <Pause className="w-3 h-3" />}
+                          {browserPaused ? 'Resume' : 'Pause'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={stopBrowserSpeech}
+                          className="px-2.5 py-1 rounded bg-blue-600 text-white font-bold text-[10px] flex items-center gap-1"
+                        >
+                          <Square className="w-2.5 h-2.5 fill-current" />
+                          Stop
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {previewError && (
+                    <div className="p-2 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-[11px] flex flex-wrap items-center justify-between gap-2">
+                      <span className="flex items-center gap-1.5">
+                        <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                        <span>{previewError}</span>
+                      </span>
+                      {browserSupported && (
+                        <button
+                          type="button"
+                          onClick={(e) =>
+                            speakWithBrowserVoice(
+                              selectedVoiceActor.sampleText,
+                              selectedVoiceActor,
+                              `browser_${selectedVoiceActor.id}`,
+                              e
+                            )
+                          }
+                          className="px-2 py-1 rounded bg-blue-600 text-white font-bold text-[10px] shrink-0"
+                        >
+                          Play Free Browser Preview
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Grouped Male (10) & Female (10) Voice Actor Picker */}
+                  {voiceDropdownOpen && (
+                    <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-4 max-h-[380px] overflow-y-auto shadow-lg">
+                      {([
+                        { title: `MALE VOICES (${maleVoiceActors.length})`, list: maleVoiceActors },
+                        { title: `FEMALE VOICES (${femaleVoiceActors.length})`, list: femaleVoiceActors },
+                      ] as const).map((group) => (
+                        <div key={group.title} className="space-y-2">
+                          <h4 className="text-[11px] font-black tracking-wider text-slate-600 uppercase px-1">
+                            {group.title}
+                          </h4>
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                            {group.list.map((actor) => {
+                              const isSelected = actor.id === selectedVoiceProfileId;
+                              const isUnavailable = actor.available === false;
+                              return (
+                                <div
+                                  key={actor.id}
+                                  onClick={() => {
+                                    if (isUnavailable) return;
+                                    setSelectedVoiceProfileId(actor.id);
+                                    setVoiceDropdownOpen(false);
+                                  }}
+                                  className={`p-2.5 rounded-xl border transition-all flex items-start justify-between gap-2 ${
+                                    isUnavailable
+                                      ? 'opacity-50 cursor-not-allowed bg-slate-100 border-slate-200'
+                                      : isSelected
+                                      ? 'cursor-pointer bg-blue-50 border-blue-500 ring-1 ring-blue-400'
+                                      : 'cursor-pointer bg-white border-slate-200 hover:border-purple-400'
+                                  }`}
+                                >
+                                  <div className="min-w-0 space-y-0.5">
+                                    <div className="flex items-center gap-1.5 flex-wrap">
+                                      <span className="text-xs font-bold text-slate-900">
+                                        {actor.styleLabel}
+                                      </span>
+                                      <span className="text-[10px] font-mono text-slate-500">
+                                        ({actor.displayName})
+                                      </span>
+                                    </div>
+                                    <p className="text-[10px] text-slate-600">
+                                      {actor.gender === 'male' ? 'Male' : 'Female'} • {actor.pitch} pitch •{' '}
+                                      {actor.supportedLanguages.join(' / ')}
+                                    </p>
+                                    <p className="text-[10px] text-slate-500 line-clamp-2">
+                                      {actor.personality}
+                                    </p>
+                                    {actor.verifiedFromApi && (
+                                      <span className="inline-block text-[9px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.2 rounded">
+                                        API Verified
+                                      </span>
+                                    )}
+                                    {isUnavailable && (
+                                      <span className="inline-block text-[9px] font-bold text-rose-700 bg-rose-50 px-1.5 py-0.2 rounded">
+                                        Unavailable
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="flex flex-col gap-1 shrink-0">
+                                    <button
+                                      type="button"
+                                      disabled={isUnavailable || previewLoadingId === actor.id}
+                                      onClick={(e) => handlePreviewVoice(actor, e)}
+                                      title={`AI Server Preview for ${actor.styleLabel}`}
+                                      className="px-2 py-1 rounded-lg bg-purple-50 hover:bg-purple-100 border border-purple-200 text-purple-700 text-[10px] font-bold flex items-center justify-center gap-1"
+                                    >
+                                      {previewLoadingId === actor.id ? (
+                                        <RefreshCw className="w-3 h-3 animate-spin" />
+                                      ) : previewPlayingId === actor.id ? (
+                                        <Square className="w-2.5 h-2.5 fill-current" />
+                                      ) : (
+                                        <Play className="w-2.5 h-2.5 fill-current" />
+                                      )}
+                                      AI
+                                    </button>
+                                    {browserSupported && (
+                                      <button
+                                        type="button"
+                                        onClick={(e) =>
+                                          speakWithBrowserVoice(
+                                            actor.sampleText,
+                                            actor,
+                                            `browser_${actor.id}`,
+                                            e
+                                          )
+                                        }
+                                        title={`Free Browser Voice Preview (0 credits, basic device voice)`}
+                                        className="px-2 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 border border-blue-200 text-blue-700 text-[10px] font-bold flex items-center justify-center gap-1"
+                                      >
+                                        {browserSpeakingId === `browser_${actor.id}` ? (
+                                          <Square className="w-2.5 h-2.5 fill-current" />
+                                        ) : (
+                                          <Volume2 className="w-3 h-3" />
+                                        )}
+                                        Free
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Language, Delivery Style, Format */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1 flex items-center gap-1">
+                      <Languages className="w-3.5 h-3.5 text-blue-600" />
+                      Language
+                    </label>
+                    <select
+                      value={language}
+                      onChange={(e) => setLanguage(e.target.value)}
+                      className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 bg-white"
+                    >
+                      <option value="Hindi">Hindi (हिन्दी)</option>
+                      <option value="English">English</option>
+                      <option value="Hinglish">Hinglish (Hindi + English)</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      Delivery Style (10)
+                    </label>
+                    <select
+                      value={voiceStyleId}
+                      onChange={(e) => setVoiceStyleId(e.target.value)}
+                      className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 bg-white"
+                    >
+                      {VOICE_DELIVERY_STYLES.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      Audio Format
+                    </label>
+                    <select
+                      value={audioOutputFormat}
+                      onChange={(e) => setAudioOutputFormat(e.target.value as AudioOutputFormat)}
+                      className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 bg-white"
+                    >
+                      <option value="mp3">MP3 (Compact 192 kbps)</option>
+                      <option value="wav">WAV (Studio Lossless)</option>
+                    </select>
+                  </div>
+                </div>
+
+                {/* Speed, Pitch & Volume DSP Controls */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3 rounded-xl bg-slate-50 border border-slate-200">
+                  <div>
+                    <div className="flex items-center justify-between text-xs font-bold text-slate-700 mb-1">
+                      <span className="flex items-center gap-1">
+                        <SlidersHorizontal className="w-3.5 h-3.5 text-blue-600" />
+                        Speech Speed
+                      </span>
+                      <span className="font-mono text-blue-700">{speechSpeed.toFixed(2)}x</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.5}
+                      max={1.75}
+                      step={0.05}
+                      value={speechSpeed}
+                      onChange={(e) => setSpeechSpeed(parseFloat(e.target.value))}
+                      className="w-full accent-blue-600"
+                    />
+                    <div className="flex justify-between text-[10px] text-slate-400">
+                      <span>0.5x Slow</span>
+                      <span>1.0x Normal</span>
+                      <span>1.75x Fast</span>
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between text-xs font-bold text-slate-700 mb-1">
+                      <span>Voice Pitch</span>
+                      <span className="font-mono text-purple-700">
+                        {pitchSemitones >= 0 ? `+${pitchSemitones}` : pitchSemitones} st
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={-6}
+                      max={6}
+                      step={0.5}
+                      value={pitchSemitones}
+                      onChange={(e) => setPitchSemitones(parseFloat(e.target.value))}
+                      className="w-full accent-purple-600"
+                    />
+                    <div className="flex justify-between text-[10px] text-slate-400">
+                      <span>-6 Deeper</span>
+                      <span>0 Natural</span>
+                      <span>+6 Higher</span>
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between text-xs font-bold text-slate-700 mb-1">
+                      <span className="flex items-center gap-1">
+                        <Volume2 className="w-3.5 h-3.5 text-indigo-600" />
+                        Output Volume
+                      </span>
+                      <span className="font-mono text-indigo-700">
+                        {Math.round(speechVolume * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.2}
+                      max={1.5}
+                      step={0.05}
+                      value={speechVolume}
+                      onChange={(e) => setSpeechVolume(parseFloat(e.target.value))}
+                      className="w-full accent-indigo-600"
+                    />
+                    <div className="flex justify-between text-[10px] text-slate-400">
+                      <span>20% Soft</span>
+                      <span>100%</span>
+                      <span>150% Boost</span>
+                    </div>
+                  </div>
+                </div>
               </div>
+            ) : currentToolObj.toolId === 'ai_music_gen' ? (
+              <div className="space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1 flex items-center gap-1">
+                      <Music className="w-3.5 h-3.5 text-purple-600" />
+                      Music Preset / Mood
+                    </label>
+                    <select
+                      value={musicPresetId}
+                      onChange={(e) => setMusicPresetId(e.target.value)}
+                      className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 bg-white"
+                    >
+                      {MUSIC_PRESETS.map((preset) => (
+                        <option key={preset.id} value={preset.id}>
+                          {preset.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
 
-              {activeCategory === 'image' ? (
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      Lyria Engine Model
+                    </label>
+                    <select
+                      value={lyriaModelId}
+                      onChange={(e) => setLyriaModelId(e.target.value)}
+                      className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 bg-white"
+                    >
+                      {LYRIA_MODELS.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.shortLabel} ({m.durationHint})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      Download Format
+                    </label>
+                    <select
+                      value={audioOutputFormat}
+                      onChange={(e) => setAudioOutputFormat(e.target.value as AudioOutputFormat)}
+                      className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 bg-white"
+                    >
+                      <option value="wav">WAV (Lossless Master)</option>
+                      <option value="mp3">MP3 (192 kbps Web)</option>
+                    </select>
+                  </div>
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  {LYRIA_MODELS.find((m) => m.id === lyriaModelId)?.description} Credits are auto-refunded if upstream quota is unavailable.
+                </p>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Output Aspect Ratio
+                  <label className="block text-xs font-bold text-slate-700 mb-1 flex items-center gap-1">
+                    <Languages className="w-3.5 h-3.5 text-blue-600" />
+                    Target Language
                   </label>
                   <select
-                    value={aspectRatio}
-                    onChange={(e) => setAspectRatio(e.target.value as AspectRatio)}
+                    value={language}
+                    onChange={(e) => setLanguage(e.target.value)}
                     className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 bg-white"
                   >
-                    <option value="1:1">1:1 (Square Post)</option>
-                    <option value="16:9">16:9 (YouTube Thumbnail)</option>
-                    <option value="9:16">9:16 (Reels / Story)</option>
-                    <option value="4:5">4:5 (Instagram Portrait)</option>
+                    <option value="English">English</option>
+                    <option value="Hindi (हिंदी)">Hindi (हिंदी)</option>
+                    <option value="Hinglish (Conversational)">Hinglish (Conversational)</option>
+                    <option value="Hindi & English (Bilingual)">Hindi & English (Bilingual)</option>
                   </select>
                 </div>
-              ) : currentToolObj.toolId === 'ai_voice_gen' ||
-                currentToolObj.toolId === 'ai_dialogue_gen' ? (
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
-                    {currentToolObj.toolId === 'ai_dialogue_gen'
-                      ? 'Primary Host Voice'
-                      : 'Voice Actor (Male / Female)'}
-                  </label>
-                  <select
-                    value={voiceName}
-                    onChange={(e) => setVoiceName(e.target.value)}
-                    className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 bg-white"
-                  >
-                    {VOICE_OPTIONS.map((v) => (
-                      <option key={v.id} value={v.id}>
-                        {v.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              ) : (
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Style / Tone / Platform Context
-                  </label>
-                  <input
-                    type="text"
-                    value={context}
-                    onChange={(e) => setContext(e.target.value)}
-                    placeholder="e.g. High-CTR, 60s Reel, D2C skincare, Cinematic"
-                    className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200"
-                  />
-                </div>
-              )}
-            </div>
 
-            {(currentToolObj.toolId === 'ai_voice_gen' ||
-              currentToolObj.toolId === 'ai_dialogue_gen') && (
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
-                  Voice Delivery Style
-                </label>
-                <select
-                  value={voiceStyle}
-                  onChange={(e) => setVoiceStyle(e.target.value)}
-                  className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 bg-white"
-                >
-                  {VOICE_STYLES.map((s) => (
-                    <option key={s} value={s}>
-                      {s}
-                    </option>
-                  ))}
-                </select>
+                {activeCategory === 'image' ? (
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      Output Aspect Ratio
+                    </label>
+                    <select
+                      value={aspectRatio}
+                      onChange={(e) => setAspectRatio(e.target.value as AspectRatio)}
+                      className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 bg-white"
+                    >
+                      <option value="1:1">1:1 (Square Post)</option>
+                      <option value="16:9">16:9 (YouTube Thumbnail)</option>
+                      <option value="9:16">9:16 (Reels / Story)</option>
+                      <option value="4:5">4:5 (Instagram Portrait)</option>
+                    </select>
+                  </div>
+                ) : (
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      Style / Tone / Platform Context
+                    </label>
+                    <input
+                      type="text"
+                      value={context}
+                      onChange={(e) => setContext(e.target.value)}
+                      placeholder="e.g. High-CTR, 60s Reel, D2C skincare, Cinematic"
+                      className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200"
+                    />
+                  </div>
+                )}
               </div>
             )}
 
@@ -1220,22 +2109,37 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
               )}
 
               {outputAudioUrl && (
-                <div className="p-4 rounded-xl bg-purple-50 border border-purple-200 space-y-2">
+                <div className="p-4 rounded-xl bg-purple-50 border border-purple-200 space-y-3">
                   <div className="flex items-center justify-between text-xs font-bold text-purple-900 flex-wrap gap-2">
                     <span className="flex items-center gap-2">
                       <Volume2 className="w-4 h-4 text-purple-600" />
-                      AI Audio ({currentToolObj.toolName})
+                      {outputAudioMeta?.actorName
+                        ? outputAudioMeta.actorName
+                        : `AI Audio (${currentToolObj.toolName})`}
                     </span>
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center flex-wrap gap-2">
                       <a
-                        href={outputAudioUrl}
+                        href={outputAudioDownloadUrl || outputAudioUrl}
                         download={`vizora_audio_${Date.now()}.${
-                          outputAudioUrl.startsWith('data:audio/wav') ? 'wav' : 'mp3'
+                          outputAudioMeta?.format ||
+                          (outputAudioUrl.startsWith('data:audio/wav') ? 'wav' : 'mp3')
                         }`}
-                        className="text-blue-700 underline flex items-center gap-1"
+                        className="px-2.5 py-1 rounded-lg bg-purple-700 hover:bg-purple-800 text-white text-xs font-bold flex items-center gap-1"
                       >
-                        <Download className="w-3.5 h-3.5" /> Download
+                        <Download className="w-3.5 h-3.5" /> Download{' '}
+                        {(
+                          outputAudioMeta?.format ||
+                          (outputAudioUrl.startsWith('data:audio/wav') ? 'wav' : 'mp3')
+                        ).toUpperCase()}
                       </a>
+                      <button
+                        type="button"
+                        onClick={handleExecuteAI}
+                        disabled={isProcessing}
+                        className="px-2.5 py-1 rounded-lg bg-white border border-purple-200 hover:bg-purple-100 text-purple-800 text-xs font-bold flex items-center gap-1"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" /> Regenerate
+                      </button>
                       <button
                         onClick={() => {
                           store.setStudioHandoff({
@@ -1255,7 +2159,79 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
                       </button>
                     </div>
                   </div>
-                  <audio controls src={outputAudioUrl} className="w-full h-10" />
+                  {outputAudioMeta && (
+                    <div className="flex flex-wrap gap-2 text-[10px] font-semibold text-purple-900">
+                      {outputAudioMeta.engineLabel && (
+                        <span
+                          className={`px-2 py-0.5 rounded border font-bold ${
+                            outputAudioMeta.fallbackUsed
+                              ? 'bg-amber-50 border-amber-300 text-amber-900'
+                              : 'bg-blue-50 border-blue-200 text-blue-800'
+                          }`}
+                        >
+                          Engine: {outputAudioMeta.engineLabel}
+                        </span>
+                      )}
+                      {outputAudioMeta.model && (
+                        <span className="px-2 py-0.5 rounded bg-white border border-purple-200 font-mono">
+                          Model: {outputAudioMeta.model}
+                        </span>
+                      )}
+                      {outputAudioMeta.language && (
+                        <span className="px-2 py-0.5 rounded bg-white border border-purple-200">
+                          {outputAudioMeta.language}
+                        </span>
+                      )}
+                      {outputAudioMeta.styleLabel && (
+                        <span className="px-2 py-0.5 rounded bg-white border border-purple-200">
+                          Style: {outputAudioMeta.styleLabel}
+                        </span>
+                      )}
+                      {outputAudioMeta.presetLabel && (
+                        <span className="px-2 py-0.5 rounded bg-white border border-purple-200">
+                          Preset: {outputAudioMeta.presetLabel}
+                        </span>
+                      )}
+                      {typeof outputAudioMeta.durationSec === 'number' && (
+                        <span className="px-2 py-0.5 rounded bg-white border border-purple-200 tabular-nums">
+                          {outputAudioMeta.durationSec.toFixed(1)}s
+                        </span>
+                      )}
+                      {outputAudioMeta.creditStatus && (
+                        <span className="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-800">
+                          {outputAudioMeta.creditStatus}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleGeneratedPlayback()}
+                      className="px-3.5 py-2 rounded-lg bg-purple-700 hover:bg-purple-800 text-white text-xs font-bold flex items-center justify-center gap-1.5 shrink-0"
+                    >
+                      {isGeneratedPlaying ? (
+                        <>
+                          <Pause className="w-3.5 h-3.5" />
+                          Pause
+                        </>
+                      ) : (
+                        <>
+                          <Play className="w-3.5 h-3.5 fill-current" />
+                          Play
+                        </>
+                      )}
+                    </button>
+                    <audio
+                      ref={generatedAudioRef}
+                      controls
+                      src={outputAudioUrl}
+                      onPlay={() => setIsGeneratedPlaying(true)}
+                      onPause={() => setIsGeneratedPlaying(false)}
+                      onEnded={() => setIsGeneratedPlaying(false)}
+                      className="w-full h-10"
+                    />
+                  </div>
                 </div>
               )}
 

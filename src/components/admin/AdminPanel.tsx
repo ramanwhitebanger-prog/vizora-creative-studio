@@ -42,6 +42,7 @@ import {
   Package,
   Mail,
 } from 'lucide-react';
+import { AudioEngineMonitor } from './AudioEngineMonitor';
 import {
   AIProviderConfig,
   AIToolSetting,
@@ -2023,6 +2024,8 @@ WHERE lower(p.email) = lower('ramanwhitebanger@gmail.com');`);
                     ))}
                   </div>
                 </div>
+
+                <AudioEngineMonitor />
 
                 {/* Telemetry & Error Logs */}
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

@@ -713,10 +713,10 @@ export const INITIAL_AI_PROVIDERS: AIProviderConfig[] = [
     providerId: 'lyria_music',
     displayName: 'Lyria AI Music Generation API',
     capability: 'music',
-    modelName: 'lyria-3-clip-preview',
+    modelName: 'lyria-4 / lyria-3-clip-preview / lyria-3-pro-preview',
     enabled: true,
     status: 'configuration_required',
-    endpointNote: 'Requires billing-enabled GEMINI_API_KEY',
+    endpointNote: 'v1beta Interactions API (requires billing quota > 0)',
   },
   {
     providerId: 'bg_removal_engine',
