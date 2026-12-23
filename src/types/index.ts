@@ -485,16 +485,6 @@ export interface GenerationHistoryItem {
   usedCredits: number;
   createdAt: string;
   sourceData?: Record<string, unknown>;
-  voiceActorId?: string;
-  voiceActorName?: string;
-  language?: string;
-  modelName?: string;
-  engineUsed?: string;
-  engineLabel?: string;
-  durationSec?: number;
-  mimeType?: string;
-  creditTransactionId?: string;
-  creditStatus?: 'deducted' | 'refunded' | 'bypassed' | 'free';
 }
 
 export interface SavedTemplate {

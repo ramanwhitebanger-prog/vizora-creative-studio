@@ -7,43 +7,20 @@ import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import {
-  checkAudioApiHealth,
-  classifyGoogleApiError,
   createVideoGenerationJob,
-  fetchVerifiedGoogleVoices,
   formatGeminiError,
   generateContentText,
   generateMusicTrack,
   generateOrEditImage,
   generateSpeechAudio,
   getGeminiClients,
-  getGeminiTtsCircuitStatus,
   hasConfiguredGeminiKey,
   isPaidKeyRequiredMessage,
-  isVertexLyria2Configured,
   normalizeVideoParams,
   parseValidatedMediaInput,
   pollVideoGenerationJob,
-  resetGeminiTtsCircuit,
-  resolveStrictVoiceActor,
   transcribeOrCaptionAudio,
-  tripGeminiTtsCircuit,
 } from './src/server/geminiService.ts';
-import {
-  getConfiguredAlternativeTtsProviders,
-  tryAlternativeTtsProviders,
-} from './src/server/ttsFallbackService.ts';
-import {
-  checkFfmpegCapabilities,
-  probeAudioDuration,
-  transformAudioBuffer,
-} from './src/server/audioDsp.ts';
-import {
-  LYRIA_MODELS,
-  MUSIC_PRESETS,
-  SUPPORTED_TTS_LANGUAGES,
-  VOICE_DELIVERY_STYLES,
-} from './src/lib/voiceCatalog.ts';
 
 dotenv.config();
 
@@ -166,30 +143,6 @@ interface ServerState {
     razorpayKeyId: string;
     testMode: boolean;
     announcementBanner: string;
-  };
-  audioMonitoring?: {
-    lastTtsSuccessAt?: string;
-    lastTtsModel?: string;
-    lastTtsVoice?: string;
-    lastTtsError?: string;
-    lastTtsErrorCategory?: string;
-    lastTtsErrorAt?: string;
-    lastMusicSuccessAt?: string;
-    lastMusicModel?: string;
-    lastMusicError?: string;
-    lastMusicErrorCategory?: string;
-    lastMusicErrorAt?: string;
-    lastMusicQuotaStatus?: string;
-    failedLogs: Array<{
-      id: string;
-      service: 'tts' | 'music';
-      model: string;
-      httpStatus: number;
-      category: string;
-      message: string;
-      adminDiagnostic?: string;
-      createdAt: string;
-    }>;
   };
 }
 
@@ -1231,116 +1184,6 @@ async function refundActorCredits(
   return actor.serverUser.aiCreditsBalance;
 }
 
-function ensureAudioMonitoring() {
-  if (!serverState.audioMonitoring) {
-    serverState.audioMonitoring = { failedLogs: [] };
-  }
-  if (!Array.isArray(serverState.audioMonitoring.failedLogs)) {
-    serverState.audioMonitoring.failedLogs = [];
-  }
-  return serverState.audioMonitoring;
-}
-
-function recordAudioMonitorSuccess(service: 'tts' | 'music', model: string, voice?: string) {
-  const mon = ensureAudioMonitoring();
-  const now = new Date().toISOString();
-  if (service === 'tts') {
-    mon.lastTtsSuccessAt = now;
-    mon.lastTtsModel = model;
-    if (voice) mon.lastTtsVoice = voice;
-    mon.lastTtsError = undefined;
-    mon.lastTtsErrorCategory = undefined;
-  } else {
-    mon.lastMusicSuccessAt = now;
-    mon.lastMusicModel = model;
-    mon.lastMusicQuotaStatus = 'ok';
-    mon.lastMusicError = undefined;
-    mon.lastMusicErrorCategory = undefined;
-  }
-  persistServerState();
-}
-
-function recordAudioMonitorFailure(
-  service: 'tts' | 'music',
-  model: string,
-  httpStatus: number,
-  category: string,
-  message: string,
-  adminDiagnostic?: string
-) {
-  const mon = ensureAudioMonitoring();
-  const now = new Date().toISOString();
-  if (service === 'tts') {
-    mon.lastTtsError = message;
-    mon.lastTtsErrorCategory = category;
-    mon.lastTtsErrorAt = now;
-    mon.lastTtsModel = model;
-  } else {
-    mon.lastMusicError = message;
-    mon.lastMusicErrorCategory = category;
-    mon.lastMusicErrorAt = now;
-    mon.lastMusicModel = model;
-    mon.lastMusicQuotaStatus = category === 'quota_zero' ? 'limit_0_free_tier' : category;
-  }
-  mon.failedLogs.unshift({
-    id: `alog_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-    service,
-    model,
-    httpStatus,
-    category,
-    message,
-    adminDiagnostic,
-    createdAt: now,
-  });
-  if (mon.failedLogs.length > 50) {
-    mon.failedLogs = mon.failedLogs.slice(0, 50);
-  }
-  persistServerState();
-}
-
-// Token-protected temporary store for large generated audio tracks (e.g. lossless Lyria 4 WAV)
-interface StoredAudioTrack {
-  buffer: Buffer;
-  mimeType: string;
-  fileName: string;
-  token: string;
-  userId: string;
-  createdAt: number;
-}
-const storedAudioTracks = new Map<string, StoredAudioTrack>();
-const AUDIO_TRACK_TTL_MS = 2 * 60 * 60 * 1000;
-const INLINE_AUDIO_MAX_BYTES = 5 * 1024 * 1024;
-
-function saveTrackForStreaming(params: {
-  buffer: Buffer;
-  mimeType: string;
-  fileName: string;
-  userId: string;
-}): { trackId: string; downloadUrl: string } {
-  const now = Date.now();
-  for (const [k, v] of storedAudioTracks.entries()) {
-    if (now - v.createdAt > AUDIO_TRACK_TTL_MS) storedAudioTracks.delete(k);
-  }
-  if (storedAudioTracks.size >= 25) {
-    const oldest = storedAudioTracks.keys().next().value;
-    if (oldest) storedAudioTracks.delete(oldest);
-  }
-  const trackId = `trk_${crypto.randomBytes(10).toString('hex')}`;
-  const token = crypto.randomBytes(16).toString('hex');
-  storedAudioTracks.set(trackId, {
-    buffer: params.buffer,
-    mimeType: params.mimeType,
-    fileName: params.fileName,
-    token,
-    userId: params.userId,
-    createdAt: now,
-  });
-  return {
-    trackId,
-    downloadUrl: `/api/audio/music/${trackId}/download?token=${token}`,
-  };
-}
-
 function recordGenerationHistory(entry: {
   userId: string;
   projectName: string;
@@ -1353,16 +1196,6 @@ function recordGenerationHistory(entry: {
   status: 'completed' | 'failed' | 'refunded';
   errorMessage?: string;
   usedCredits: number;
-  voiceActorId?: string;
-  voiceActorName?: string;
-  language?: string;
-  modelName?: string;
-  durationSec?: number;
-  mimeType?: string;
-  engineUsed?: string;
-  engineLabel?: string;
-  creditTransactionId?: string;
-  creditStatus?: 'deducted' | 'refunded' | 'bypassed' | 'free';
 }) {
   const item = {
     id: `gen_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -1967,52 +1800,6 @@ app.post('/api/ai/content', async (req, res) => {
   }
 });
 
-// ==========================================
-// Audio Catalog, Verified Voices & Streaming Download
-// ==========================================
-app.get('/api/audio/voices', async (req, res) => {
-  const forceRefresh = req.query.refresh === '1';
-  const result = await fetchVerifiedGoogleVoices(forceRefresh);
-  const maleVoices = result.voices.filter((v) => v.gender === 'male');
-  const femaleVoices = result.voices.filter((v) => v.gender === 'female');
-  return res.json({
-    success: true,
-    voices: result.voices,
-    maleVoices,
-    femaleVoices,
-    apiAvailableCount: result.apiAvailableCount,
-    totalApiVoices: result.totalApiVoices,
-    unavailableVoiceIds: result.unavailableVoiceIds,
-    source: result.source,
-    warning: result.error,
-    languages: SUPPORTED_TTS_LANGUAGES,
-    styles: VOICE_DELIVERY_STYLES,
-    musicPresets: MUSIC_PRESETS,
-    lyriaModels: LYRIA_MODELS,
-    geminiCircuit: getGeminiTtsCircuitStatus(),
-    alternativeProviders: getConfiguredAlternativeTtsProviders(),
-    browserFallbackSupported: true,
-  });
-});
-
-app.get('/api/audio/music/:trackId/download', (req, res) => {
-  const { trackId } = req.params;
-  const token = String(req.query.token || '');
-  const entry = storedAudioTracks.get(trackId);
-  if (!entry || Date.now() - entry.createdAt > AUDIO_TRACK_TTL_MS) {
-    return res.status(404).json({ success: false, error: 'Audio track not found or expired.' });
-  }
-  const expected = Buffer.from(entry.token);
-  const supplied = Buffer.from(token);
-  if (expected.length !== supplied.length || !crypto.timingSafeEqual(expected, supplied)) {
-    return res.status(403).json({ success: false, error: 'Invalid track access token.' });
-  }
-  res.setHeader('Content-Type', entry.mimeType);
-  res.setHeader('Content-Length', String(entry.buffer.length));
-  res.setHeader('Content-Disposition', `inline; filename="${entry.fileName}"`);
-  return res.send(entry.buffer);
-});
-
 app.get('/api/ai/history', async (req, res) => {
   const actor = await resolveExecutionActor(req, {
     userId: String(req.query.userId || ''),
@@ -2024,167 +1811,15 @@ app.get('/api/ai/history', async (req, res) => {
   return res.json({ success: true, history: items });
 });
 
-// Simple per-IP throttle for free voice previews
-const previewThrottle = new Map<string, number[]>();
-app.post('/api/ai/tts/preview', async (req, res) => {
-  const { voiceProfileId, voice, language = 'English', style = 'friendly', text } = req.body || {};
-
-  // Strictly validate requested voice actor — never silently substitute
-  let selectedActor;
-  try {
-    selectedActor = resolveStrictVoiceActor(voice, voiceProfileId);
-  } catch (valErr: any) {
-    return res.status(400).json({
-      success: false,
-      error: valErr?.message || 'Invalid voice actor selected.',
-    });
-  }
-
-  const clientIp = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'local').split(',')[0].trim();
-  const now = Date.now();
-  const recent = (previewThrottle.get(clientIp) || []).filter((t) => now - t < 60_000);
-  if (recent.length >= 12) {
-    return res.status(429).json({
-      success: false,
-      error: 'Too many preview requests in a minute. Please wait a moment.',
-    });
-  }
-  recent.push(now);
-  previewThrottle.set(clientIp, recent);
-
-  const previewText =
-    typeof text === 'string' && text.trim()
-      ? text.trim().slice(0, 220)
-      : selectedActor.sampleText;
-
-  // Circuit breaker check: never repeatedly call Gemini when quota is zero
-  const circuit = getGeminiTtsCircuitStatus();
-  if (!circuit.open && getGeminiClients()) {
-    try {
-      await fetchVerifiedGoogleVoices(false);
-      const speech = await generateSpeechAudio({
-        text: previewText,
-        voice: selectedActor.providerVoiceId,
-        voiceProfileId: selectedActor.id,
-        style: String(style || 'friendly'),
-        language: String(language || 'English'),
-        mode: 'single',
-        usePreviewCache: true,
-      });
-      const durationSec = await probeAudioDuration(speech.audioBuffer, speech.mimeType);
-      recordAudioMonitorSuccess('tts', speech.model, selectedActor.displayName);
-      return res.json({
-        success: true,
-        audioDataUrl: speech.audioDataUrl,
-        mimeType: speech.mimeType,
-        model: speech.model,
-        engineUsed: 'gemini-tts',
-        engineLabel: 'Gemini AI TTS (Studio Neural)',
-        voiceActorId: selectedActor.id,
-        voiceActorName: selectedActor.displayName,
-        voiceStyleLabel: selectedActor.styleLabel,
-        gender: selectedActor.gender,
-        durationSec,
-        cacheHit: Boolean(speech.cacheHit),
-      });
-    } catch (err: any) {
-      const classified = classifyGoogleApiError(err, 'Voice Preview (TTS)');
-      tripGeminiTtsCircuit(classified);
-      recordAudioMonitorFailure(
-        'tts',
-        'gemini-3.8-flash-lite-tts',
-        classified.httpStatus,
-        classified.category,
-        classified.message,
-        classified.adminDiagnostic
-      );
-      // Try Tier 2 alternative provider below before returning fallback hint
-      const altTry = await tryAlternativeTtsProviders({
-        text: previewText,
-        gender: selectedActor.gender,
-        language: String(language || 'English'),
-      });
-      if (altTry.ok) {
-        const durationSec = await probeAudioDuration(altTry.result.audioBuffer, altTry.result.mimeType);
-        return res.json({
-          success: true,
-          audioDataUrl: `data:${altTry.result.mimeType};base64,${altTry.result.audioBuffer.toString('base64')}`,
-          mimeType: altTry.result.mimeType,
-          model: altTry.result.model,
-          engineUsed: altTry.result.provider,
-          engineLabel: `${altTry.result.providerLabel} (Fallback AI)`,
-          voiceActorId: selectedActor.id,
-          voiceActorName: selectedActor.displayName,
-          voiceStyleLabel: selectedActor.styleLabel,
-          gender: selectedActor.gender,
-          durationSec,
-          fallbackFromGemini: true,
-          geminiReason: classified.message,
-        });
-      }
-      return res.status(classified.httpStatus).json({
-        success: false,
-        status: classified.category === 'quota_zero' ? 'billing_required' : 'api_error',
-        errorCategory: classified.category,
-        fallbackRecommended: 'browser_speech_synthesis',
-        circuit: getGeminiTtsCircuitStatus(),
-        error: classified.message,
-        adminDiagnostic: classified.adminDiagnostic,
-      });
-    }
-  }
-
-  // Gemini circuit is open OR key missing — try Tier 2 alternative provider cleanly without hammering Gemini
-  const alt = await tryAlternativeTtsProviders({
-    text: previewText,
-    gender: selectedActor.gender,
-    language: String(language || 'English'),
-  });
-  if (alt.ok) {
-    const durationSec = await probeAudioDuration(alt.result.audioBuffer, alt.result.mimeType);
-    return res.json({
-      success: true,
-      audioDataUrl: `data:${alt.result.mimeType};base64,${alt.result.audioBuffer.toString('base64')}`,
-      mimeType: alt.result.mimeType,
-      model: alt.result.model,
-      engineUsed: alt.result.provider,
-      engineLabel: `${alt.result.providerLabel} (Fallback AI)`,
-      voiceActorId: selectedActor.id,
-      voiceActorName: selectedActor.displayName,
-      voiceStyleLabel: selectedActor.styleLabel,
-      gender: selectedActor.gender,
-      durationSec,
-      fallbackFromGemini: true,
-      geminiReason: circuit.reason || 'Gemini TTS unavailable',
-    });
-  }
-
-  return res.status(circuit.open ? 429 : 503).json({
-    success: false,
-    status: circuit.category === 'quota_zero' ? 'billing_required' : 'quota_cooldown',
-    errorCategory: circuit.category || 'configuration_required',
-    fallbackRecommended: 'browser_speech_synthesis',
-    circuit,
-    error: circuit.open
-      ? `Gemini TTS is paused (${circuit.remainingSeconds}s cooldown) after quota limit error. Use Browser Voice Preview for free.`
-      : 'No server AI TTS provider is currently available. Use Browser Voice Preview for free.',
-  });
-});
-
 // ==========================================
-// AI Text-to-Speech & Multi-Speaker Dialogue Endpoint (Smart 3-Tier Engine)
+// AI Text-to-Speech & Multi-Speaker Dialogue Endpoint
 // ==========================================
 app.post('/api/ai/tts', async (req, res) => {
   const {
     text,
-    voice,
-    voiceProfileId,
+    voice = 'Algieba',
     style = 'friendly',
     language = 'English',
-    speed = 1.0,
-    pitchSemitones = 0,
-    volume = 1.0,
-    outputFormat = 'mp3',
     mode,
     toolId = 'ai_voice_gen',
     toolName = 'AI Voice Generator (TTS)',
@@ -2204,26 +1839,6 @@ app.post('/api/ai/tts', async (req, res) => {
       error: 'TTS script exceeds maximum allowed length (10,000 characters).',
     });
   }
-
-  // Strict voice actor validation BEFORE deducting credits (never silently substitutes another voice)
-  let selectedActor;
-  try {
-    selectedActor = resolveStrictVoiceActor(voice, voiceProfileId);
-  } catch (valErr: any) {
-    return res.status(400).json({
-      success: false,
-      error: valErr?.message || 'Selected voice actor is invalid.',
-    });
-  }
-
-  const targetFormat: 'wav' | 'mp3' = outputFormat === 'wav' ? 'wav' : 'mp3';
-  const clampedSpeed = Number.isFinite(Number(speed)) ? Math.min(2.0, Math.max(0.5, Number(speed))) : 1.0;
-  const clampedPitch = Number.isFinite(Number(pitchSemitones))
-    ? Math.min(6, Math.max(-6, Number(pitchSemitones)))
-    : 0;
-  const clampedVolume = Number.isFinite(Number(volume))
-    ? Math.min(1.5, Math.max(0.1, Number(volume)))
-    : 1.0;
 
   const actor = await resolveExecutionActor(req, { userId, userEmail, userName });
   const idemKey = requestId ? `tts:${actor.userId}:${requestId}` : '';
@@ -2246,82 +1861,86 @@ app.post('/api/ai/tts', async (req, res) => {
       });
     }
 
-    const circuit = getGeminiTtsCircuitStatus();
-    let audioBuffer: Buffer | null = null;
-    let sourceMimeType = 'audio/wav';
-    let modelUsed = 'gemini-3.8-flash-lite-tts';
-    let engineUsed = 'gemini-tts';
-    let engineLabel = 'Gemini AI TTS (Studio Neural)';
-    let fallbackReason: string | null = null;
-    let lastClassified = null;
-
-    // TIER 1: Gemini AI TTS (only if key exists AND circuit breaker is NOT open)
-    if (getGeminiClients() && !circuit.open) {
-      try {
-        const resolvedMode: 'single' | 'dialogue' =
-          mode === 'dialogue' || toolId === 'ai_dialogue_gen' ? 'dialogue' : 'single';
-        await fetchVerifiedGoogleVoices(false);
-        const speech = await generateSpeechAudio({
-          text: cleanText,
-          voice: selectedActor.providerVoiceId,
-          voiceProfileId: selectedActor.id,
-          style,
-          language,
-          mode: resolvedMode,
-        });
-        audioBuffer = speech.audioBuffer;
-        sourceMimeType = speech.mimeType;
-        modelUsed = speech.model;
-        updateProviderStatus('gemini_tts', 'connected');
-        recordAudioMonitorSuccess('tts', speech.model, selectedActor.displayName);
-      } catch (err: any) {
-        console.error('Gemini TTS error:', err);
-        lastClassified = classifyGoogleApiError(err, 'Gemini TTS');
-        tripGeminiTtsCircuit(lastClassified);
-        fallbackReason = lastClassified.message;
-        updateProviderStatus('gemini_tts', 'api_error', lastClassified.message);
-        recordAudioMonitorFailure(
-          'tts',
-          'gemini-3.8-flash-lite-tts',
-          lastClassified.httpStatus,
-          lastClassified.category,
-          lastClassified.message,
-          lastClassified.adminDiagnostic
-        );
-      }
-    } else if (circuit.open) {
-      fallbackReason = `Gemini TTS paused (${circuit.remainingSeconds}s cooldown): ${circuit.reason || 'Quota limit reached.'}`;
-    } else {
-      fallbackReason = 'GEMINI_API_KEY is not configured on the server.';
-    }
-
-    // TIER 2: Configured Alternative Server TTS Provider (ElevenLabs / Google Cloud TTS / OpenAI TTS)
-    if (!audioBuffer) {
-      const alt = await tryAlternativeTtsProviders({
-        text: cleanText,
-        gender: selectedActor.gender,
-        language,
+    if (!getGeminiClients()) {
+      const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, 'GEMINI_API_KEY missing', requestId);
+      updateProviderStatus('gemini_tts', 'configuration_required', 'GEMINI_API_KEY is missing.');
+      recordProviderUsage({
+        userId: actor.userId,
+        providerId: 'gemini_tts',
+        endpoint: '/api/ai/tts',
+        unitsUsed: 0,
+        unitType: 'chars',
+        estimatedCostUSD: 0,
+        vizoraCreditsCharged: 0,
+        status: 'refunded',
+        errorMessage: 'GEMINI_API_KEY missing',
       });
-      if (alt.ok) {
-        audioBuffer = alt.result.audioBuffer;
-        sourceMimeType = alt.result.mimeType;
-        modelUsed = alt.result.model;
-        engineUsed = alt.result.provider;
-        engineLabel = `${alt.result.providerLabel} (Fallback AI)`;
-      } else if (alt.errors.length > 0) {
-        fallbackReason = `${fallbackReason || 'Gemini unavailable'} | Fallback errors: ${alt.errors.join('; ')}`;
-      }
+      return res.status(503).json({
+        success: false,
+        status: 'configuration_required',
+        refunded: reservation.cost > 0,
+        creditsBalance: refundedBal,
+        error: 'AI TTS API is not configured (GEMINI_API_KEY missing in Secrets).',
+      });
     }
 
-    // Neither Tier 1 nor Tier 2 succeeded → Guarantee FULL automatic credit refund & honest error
-    if (!audioBuffer) {
-      const errMsg = fallbackReason || 'All server AI TTS engines are currently unavailable.';
-      const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, errMsg, requestId);
-      const httpStatus =
-        lastClassified?.httpStatus ||
-        (circuit.open ? 429 : !getGeminiClients() ? 503 : 502);
-      const category = lastClassified?.category || circuit.category || 'configuration_required';
+    try {
+      const resolvedMode: 'single' | 'dialogue' =
+        mode === 'dialogue' || toolId === 'ai_dialogue_gen' ? 'dialogue' : 'single';
+      const result = await generateSpeechAudio({
+        text: cleanText,
+        voice: String(voice || 'Algieba'),
+        style: String(style || 'friendly'),
+        language: String(language || 'English'),
+        mode: resolvedMode,
+      });
 
+      updateProviderStatus('gemini_tts', 'connected');
+      recordProviderUsage({
+        userId: actor.userId,
+        providerId: 'gemini_tts',
+        endpoint: '/api/ai/tts',
+        unitsUsed: cleanText.length,
+        unitType: 'chars',
+        estimatedCostUSD: Number(((cleanText.length / 1000) * 0.002).toFixed(4)),
+        vizoraCreditsCharged: reservation.cost,
+        status: 'success',
+      });
+
+      const historyItem = recordGenerationHistory({
+        userId: actor.userId,
+        projectName:
+          resolvedMode === 'dialogue'
+            ? `Dialogue: ${cleanText.slice(0, 26)}`
+            : `Voiceover: ${cleanText.slice(0, 26)}`,
+        projectType: 'audio',
+        toolId,
+        toolName,
+        prompt: cleanText,
+        previewUrl: result.audioDataUrl,
+        outputText: `Generated ${language} audio (${voice}, ${style}).`,
+        status: 'completed',
+        usedCredits: reservation.cost,
+      });
+
+      const payload = {
+        success: true,
+        audioDataUrl: result.audioDataUrl,
+        mimeType: result.mimeType,
+        model: result.model,
+        bypassedCredits: reservation.bypassed,
+        creditsUsed: reservation.cost,
+        creditsBalance: actor.serverUser.aiCreditsBalance,
+        historyItem,
+      };
+      cacheIdempotencyResult(idemKey, 200, payload);
+      return res.json(payload);
+    } catch (err: any) {
+      console.error('Gemini TTS error:', err);
+      const errMsg = formatGeminiError(err, 'AI Voice generation failed.');
+      const paidKeyNeeded = isPaidKeyRequiredMessage(errMsg);
+      const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, errMsg, requestId);
+      updateProviderStatus('gemini_tts', 'api_error', errMsg);
       recordProviderUsage({
         userId: actor.userId,
         providerId: 'gemini_tts',
@@ -2333,10 +1952,9 @@ app.post('/api/ai/tts', async (req, res) => {
         status: 'refunded',
         errorMessage: errMsg,
       });
-
       const historyItem = recordGenerationHistory({
         userId: actor.userId,
-        projectName: `Voiceover (${selectedActor.displayName}): ${cleanText.slice(0, 26)}`,
+        projectName: `Voiceover: ${cleanText.slice(0, 26)}`,
         projectType: 'audio',
         toolId,
         toolName,
@@ -2344,112 +1962,17 @@ app.post('/api/ai/tts', async (req, res) => {
         status: 'refunded',
         errorMessage: errMsg,
         usedCredits: 0,
-        voiceActorId: selectedActor.id,
-        voiceActorName: `${selectedActor.displayName} (${selectedActor.styleLabel})`,
-        language,
-        modelName: modelUsed,
-        engineUsed,
-        engineLabel,
-        creditTransactionId: reservation.transactionId,
-        creditStatus: reservation.cost > 0 ? 'refunded' : 'bypassed',
       });
-
-      return res.status(httpStatus).json({
+      return res.status(paidKeyNeeded ? 402 : 502).json({
         success: false,
-        status: category === 'quota_zero' ? 'billing_required' : circuit.open ? 'quota_cooldown' : 'api_error',
-        errorCategory: category,
-        circuit: getGeminiTtsCircuitStatus(),
-        fallbackRecommended: 'browser_speech_synthesis',
-        configuredAlternatives: getConfiguredAlternativeTtsProviders(),
-        adminDiagnostic:
-          lastClassified?.adminDiagnostic ||
-          'Circuit breaker active to avoid repeated failed requests. Add billing quota to GEMINI_API_KEY or configure ELEVENLABS_API_KEY / GOOGLE_TTS_API_KEY / OPENAI_API_KEY in Secrets for automatic server fallback.',
+        status: paidKeyNeeded ? 'billing_required' : 'api_error',
+        requiresPaidKey: paidKeyNeeded,
         refunded: reservation.cost > 0,
         creditsBalance: refundedBal,
         historyItem,
         error: `${errMsg}${reservation.cost > 0 ? ` (${reservation.cost} credits automatically refunded.)` : ''}`,
       });
     }
-
-    // Apply real FFmpeg DSP (speed, pitch, volume, MP3/WAV export)
-    const transformed = await transformAudioBuffer({
-      inputBuffer: audioBuffer,
-      inputMimeType: sourceMimeType,
-      targetFormat,
-      speed: clampedSpeed,
-      pitchSemitones: clampedPitch,
-      volume: clampedVolume,
-    });
-
-    const finalDataUrl = `data:${transformed.mimeType};base64,${transformed.buffer.toString('base64')}`;
-
-    recordProviderUsage({
-      userId: actor.userId,
-      providerId: engineUsed === 'gemini-tts' ? 'gemini_tts' : engineUsed,
-      endpoint: '/api/ai/tts',
-      unitsUsed: cleanText.length,
-      unitType: 'chars',
-      estimatedCostUSD: Number(((cleanText.length / 1000) * 0.002).toFixed(4)),
-      vizoraCreditsCharged: reservation.cost,
-      status: 'success',
-    });
-
-    const creditStatus: 'deducted' | 'bypassed' | 'free' = reservation.bypassed
-      ? 'bypassed'
-      : reservation.cost > 0
-      ? 'deducted'
-      : 'free';
-
-    const historyItem = recordGenerationHistory({
-      userId: actor.userId,
-      projectName:
-        mode === 'dialogue' || toolId === 'ai_dialogue_gen'
-          ? `Dialogue (${selectedActor.displayName}): ${cleanText.slice(0, 26)}`
-          : `Voiceover (${selectedActor.styleLabel}): ${cleanText.slice(0, 26)}`,
-      projectType: 'audio',
-      toolId,
-      toolName,
-      prompt: cleanText,
-      previewUrl: transformed.buffer.length <= INLINE_AUDIO_MAX_BYTES ? finalDataUrl : undefined,
-      outputText: `Generated ${language} audio via ${engineLabel} using ${selectedActor.styleLabel} (${selectedActor.displayName}) — ${clampedSpeed.toFixed(2)}x, pitch ${clampedPitch >= 0 ? '+' : ''}${clampedPitch}st, vol ${Math.round(clampedVolume * 100)}%.`,
-      status: 'completed',
-      usedCredits: reservation.cost,
-      voiceActorId: selectedActor.id,
-      voiceActorName: `${selectedActor.styleLabel} (${selectedActor.displayName})`,
-      language,
-      modelName: modelUsed,
-      engineUsed,
-      engineLabel,
-      durationSec: transformed.durationSec ?? undefined,
-      mimeType: transformed.mimeType,
-      creditTransactionId: reservation.transactionId,
-      creditStatus,
-    });
-
-    const payload = {
-      success: true,
-      audioDataUrl: finalDataUrl,
-      mimeType: transformed.mimeType,
-      format: targetFormat,
-      model: modelUsed,
-      engineUsed,
-      engineLabel,
-      fallbackUsed: engineUsed !== 'gemini-tts',
-      fallbackReason: engineUsed !== 'gemini-tts' ? fallbackReason : undefined,
-      voiceActorId: selectedActor.id,
-      voiceActorName: selectedActor.displayName,
-      voiceStyleLabel: selectedActor.styleLabel,
-      gender: selectedActor.gender,
-      durationSec: transformed.durationSec,
-      dspApplied: transformed.dspApplied,
-      bypassedCredits: reservation.bypassed,
-      creditsUsed: reservation.cost,
-      creditTransactionId: reservation.transactionId,
-      creditsBalance: actor.serverUser.aiCreditsBalance,
-      historyItem,
-    };
-    cacheIdempotencyResult(idemKey, 200, payload);
-    return res.json(payload);
   } finally {
     if (idemKey) inFlightRequests.delete(idemKey);
   }
@@ -2835,17 +2358,14 @@ app.post('/api/ai/image', async (req, res) => {
 });
 
 // ==========================================
-// AI Music Generation (Lyria 4 / 3 Clip / 3 Pro / 3.5 via v1beta Interactions)
+// AI Music Generation (Lyria 3 Clip Preview)
 // ==========================================
 app.post('/api/ai/music', async (req, res) => {
   const {
     prompt,
     mood = 'commercial',
-    presetId,
-    model = 'lyria-4',
-    outputFormat = 'wav',
     toolId = 'ai_music_gen',
-    toolName = 'AI Music & BGM Generator (Lyria)',
+    toolName = 'AI Music & BGM Generator',
     userId = 'usr_guest',
     userEmail,
     userName,
@@ -2863,16 +2383,6 @@ app.post('/api/ai/music', async (req, res) => {
     });
   }
 
-  const allowedModelIds = new Set(LYRIA_MODELS.map((m) => m.id));
-  const selectedModel = String(model || 'lyria-4').trim();
-  if (!allowedModelIds.has(selectedModel as any)) {
-    return res.status(400).json({
-      success: false,
-      error: `Unsupported Lyria model "${selectedModel}". Supported models: ${Array.from(allowedModelIds).join(', ')}.`,
-    });
-  }
-
-  const targetFormat: 'wav' | 'mp3' = outputFormat === 'mp3' ? 'mp3' : 'wav';
   const actor = await resolveExecutionActor(req, { userId, userEmail, userName });
   const idemKey = requestId ? `music:${actor.userId}:${requestId}` : '';
   if (idemKey) {
@@ -2903,13 +2413,6 @@ app.post('/api/ai/music', async (req, res) => {
         requestId
       );
       updateProviderStatus('lyria_music', 'configuration_required', 'GEMINI_API_KEY is missing.');
-      recordAudioMonitorFailure(
-        'music',
-        selectedModel,
-        503,
-        'configuration_required',
-        'GEMINI_API_KEY is not configured.'
-      );
       recordProviderUsage({
         userId: actor.userId,
         providerId: 'lyria_music',
@@ -2926,87 +2429,48 @@ app.post('/api/ai/music', async (req, res) => {
         status: 'configuration_required',
         refunded: reservation.cost > 0,
         creditsBalance: refundedBal,
-        error: 'AI Music API is not configured (GEMINI_API_KEY missing in Secrets). Credits refunded.',
+        error: 'AI Music API is not configured (GEMINI_API_KEY missing in Secrets).',
       });
     }
 
     try {
       const track = await generateMusicTrack({
         prompt: cleanPrompt,
-        mood,
-        presetId,
-        model: selectedModel,
-        outputFormat: targetFormat,
+        mood: String(mood || 'commercial'),
       });
-
-      const processed = await transformAudioBuffer({
-        inputBuffer: track.audioBuffer,
-        inputMimeType: track.mimeType,
-        targetFormat,
-      });
-
-      const isInlineSafe = processed.buffer.length <= INLINE_AUDIO_MAX_BYTES;
-      const fileExt = targetFormat === 'mp3' ? 'mp3' : 'wav';
-      const streamInfo = saveTrackForStreaming({
-        buffer: processed.buffer,
-        mimeType: processed.mimeType,
-        fileName: `vizora_lyria_${Date.now()}.${fileExt}`,
-        userId: actor.userId,
-      });
-      const audioUrl = isInlineSafe
-        ? `data:${processed.mimeType};base64,${processed.buffer.toString('base64')}`
-        : streamInfo.downloadUrl;
 
       updateProviderStatus('lyria_music', 'connected');
-      recordAudioMonitorSuccess('music', track.model);
       recordProviderUsage({
         userId: actor.userId,
         providerId: 'lyria_music',
         endpoint: '/api/ai/music',
-        unitsUsed: processed.durationSec || 30,
+        unitsUsed: 30,
         unitType: 'seconds',
-        estimatedCostUSD: track.model === 'lyria-3-clip-preview' ? 0.04 : 0.08,
+        estimatedCostUSD: 0.04,
         vizoraCreditsCharged: reservation.cost,
         status: 'success',
       });
 
-      const creditStatus: 'deducted' | 'bypassed' | 'free' = reservation.bypassed
-        ? 'bypassed'
-        : reservation.cost > 0
-        ? 'deducted'
-        : 'free';
-
       const historyItem = recordGenerationHistory({
         userId: actor.userId,
-        projectName: `AI Music (${track.presetLabel}): ${cleanPrompt.slice(0, 26)}`,
+        projectName: `AI Music: ${cleanPrompt.slice(0, 26)}`,
         projectType: 'audio',
         toolId,
         toolName,
         prompt: cleanPrompt,
-        previewUrl: audioUrl,
-        outputText: track.lyrics || `Generated ${track.presetLabel} track via ${track.model} (${fileExt.toUpperCase()}).`,
+        previewUrl: track.audioDataUrl,
+        outputText: track.lyrics || `Generated ${mood} track.`,
         status: 'completed',
         usedCredits: reservation.cost,
-        modelName: track.model,
-        durationSec: processed.durationSec ?? undefined,
-        mimeType: processed.mimeType,
-        creditTransactionId: reservation.transactionId,
-        creditStatus,
       });
 
       const payload = {
         success: true,
-        audioDataUrl: audioUrl,
-        downloadUrl: streamInfo.downloadUrl,
-        mimeType: processed.mimeType,
-        format: targetFormat,
-        model: track.model,
-        presetLabel: track.presetLabel,
-        durationSec: processed.durationSec,
+        audioDataUrl: track.audioDataUrl,
         lyrics: track.lyrics,
+        model: track.model,
         bypassedCredits: reservation.bypassed,
         creditsUsed: reservation.cost,
-        creditTransactionId: reservation.transactionId,
         creditsBalance: actor.serverUser.aiCreditsBalance,
         historyItem,
       };
@@ -3014,23 +2478,10 @@ app.post('/api/ai/music', async (req, res) => {
       return res.json(payload);
     } catch (err: any) {
       console.error('Lyria music error:', err);
-      const classified = classifyGoogleApiError(err, `Lyria Music (${selectedModel})`);
-      const refundedBal = await refundActorCredits(
-        actor,
-        reservation.cost,
-        toolName,
-        classified.message,
-        requestId
-      );
-      updateProviderStatus('lyria_music', 'api_error', classified.message);
-      recordAudioMonitorFailure(
-        'music',
-        selectedModel,
-        classified.httpStatus,
-        classified.category,
-        classified.message,
-        classified.adminDiagnostic
-      );
+      const errMsg = formatGeminiError(err, 'AI Music generation failed.');
+      const paidKeyNeeded = isPaidKeyRequiredMessage(errMsg);
+      const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, errMsg, requestId);
+      updateProviderStatus('lyria_music', 'api_error', errMsg);
       recordProviderUsage({
         userId: actor.userId,
         providerId: 'lyria_music',
@@ -3040,34 +2491,27 @@ app.post('/api/ai/music', async (req, res) => {
         estimatedCostUSD: 0,
         vizoraCreditsCharged: 0,
         status: 'refunded',
-        errorMessage: classified.message,
+        errorMessage: errMsg,
       });
       const historyItem = recordGenerationHistory({
         userId: actor.userId,
-        projectName: `AI Music (${selectedModel}): ${cleanPrompt.slice(0, 26)}`,
+        projectName: `AI Music: ${cleanPrompt.slice(0, 26)}`,
         projectType: 'audio',
         toolId,
         toolName,
         prompt: cleanPrompt,
         status: 'refunded',
-        errorMessage: classified.message,
+        errorMessage: errMsg,
         usedCredits: 0,
-        modelName: selectedModel,
-        creditTransactionId: reservation.transactionId,
-        creditStatus: reservation.cost > 0 ? 'refunded' : 'bypassed',
       });
-      const responseCode = classified.httpStatus >= 400 && classified.httpStatus < 600 ? classified.httpStatus : 502;
-      return res.status(responseCode).json({
+      return res.status(paidKeyNeeded ? 402 : 502).json({
         success: false,
-        status: classified.category === 'quota_zero' ? 'billing_required' : 'api_error',
-        errorCategory: classified.category,
-        model: selectedModel,
-        adminDiagnostic: classified.adminDiagnostic,
-        vertexFallbackConfigured: isVertexLyria2Configured(),
+        status: paidKeyNeeded ? 'billing_required' : 'api_error',
+        requiresPaidKey: paidKeyNeeded,
         refunded: reservation.cost > 0,
         creditsBalance: refundedBal,
         historyItem,
-        error: `${classified.message}${reservation.cost > 0 ? ` (${reservation.cost} credits automatically refunded.)` : ''}`,
+        error: `${errMsg}${reservation.cost > 0 ? ` (${reservation.cost} credits automatically refunded.)` : ''}`,
       });
     }
   } finally {
@@ -4640,13 +4084,10 @@ app.post('/api/admin/providers/test', requireAdmin, requireRole('super_admin', '
         continue;
       }
       try {
-        await generateMusicTrack({ prompt: 'Calm ambient sine tone', mood: 'background_music', model: 'lyria-4' });
+        await generateMusicTrack({ prompt: 'Calm ambient sine tone', mood: 'background' });
         updateProviderStatus(prov.providerId, 'connected');
-        recordAudioMonitorSuccess('music', 'lyria-4');
       } catch (err: any) {
-        const classified = classifyGoogleApiError(err, 'Lyria Music');
-        updateProviderStatus(prov.providerId, 'api_error', classified.message);
-        recordAudioMonitorFailure('music', 'lyria-4', classified.httpStatus, classified.category, classified.message, classified.adminDiagnostic);
+        updateProviderStatus(prov.providerId, 'api_error', formatGeminiError(err, 'Music API test failed.'));
       }
       continue;
     }
@@ -4677,152 +4118,6 @@ app.post('/api/admin/providers/test', requireAdmin, requireRole('super_admin', '
   }
 
   return res.json({ success: true, providers: serverState.aiProviders });
-});
-
-// ==========================================
-// Admin-Only Audio API Monitoring (NEVER exposes secret API keys)
-// ==========================================
-app.get('/api/admin/audio/monitor', requireAdmin, requireRole('super_admin', 'admin'), async (req, res) => {
-  const forceRefresh = req.query.refresh === '1';
-  const [health, ffmpeg] = await Promise.all([
-    checkAudioApiHealth(forceRefresh),
-    checkFfmpegCapabilities(),
-  ]);
-  const mon = ensureAudioMonitoring();
-  const ttsProvider = serverState.aiProviders.find((p) => p.providerId === 'gemini_tts');
-  const musicProvider = serverState.aiProviders.find((p) => p.providerId === 'lyria_music');
-
-  return res.json({
-    success: true,
-    checkedAt: health.checkedAt,
-    keyConfigured: health.keyConfigured,
-    ffmpegAvailable: ffmpeg.available,
-    rubberbandPitchSupport: ffmpeg.hasRubberband,
-    tts: {
-      status: ttsProvider?.status || (health.keyConfigured ? 'configured' : 'configuration_required'),
-      activeModel: mon.lastTtsModel || 'gemini-3.8-flash-lite-tts',
-      availableModels: health.ttsModelsAvailable,
-      availableVoiceCount: health.availableVoiceCount,
-      totalConfiguredVoices: health.totalConfiguredVoices,
-      voicesSource: health.voicesSource,
-      unavailableVoiceIds: health.unavailableVoiceIds,
-      lastSuccessAt: mon.lastTtsSuccessAt || null,
-      lastSuccessVoice: mon.lastTtsVoice || null,
-      lastError: mon.lastTtsError || ttsProvider?.lastError || null,
-      lastErrorCategory: mon.lastTtsErrorCategory || null,
-      lastErrorAt: mon.lastTtsErrorAt || null,
-      circuitBreaker: getGeminiTtsCircuitStatus(),
-      alternativeProvidersConfigured: getConfiguredAlternativeTtsProviders(),
-    },
-    music: {
-      status: musicProvider?.status || (health.keyConfigured ? 'configuration_required' : 'disconnected'),
-      activeModel: mon.lastMusicModel || 'lyria-4',
-      availableModels: health.lyriaModelsAvailable,
-      quotaStatus: mon.lastMusicQuotaStatus || 'unchecked',
-      vertexLyria2Configured: health.vertexLyria2Configured,
-      lastSuccessAt: mon.lastMusicSuccessAt || null,
-      lastError: mon.lastMusicError || musicProvider?.lastError || null,
-      lastErrorCategory: mon.lastMusicErrorCategory || null,
-      lastErrorAt: mon.lastMusicErrorAt || null,
-    },
-    healthError: health.error || null,
-    failedLogs: mon.failedLogs.slice(0, 25),
-  });
-});
-
-app.post('/api/admin/audio/reset-circuit', requireAdmin, requireRole('super_admin', 'admin'), (_req, res) => {
-  resetGeminiTtsCircuit();
-  return res.json({
-    success: true,
-    circuitBreaker: getGeminiTtsCircuitStatus(),
-    message: 'Gemini TTS circuit breaker reset. Next request will re-check live quota.',
-  });
-});
-
-app.post('/api/admin/audio/test', requireAdmin, requireRole('super_admin', 'admin'), async (req, res) => {
-  const target = String(req.body?.target || 'health');
-  const model = String(req.body?.model || 'lyria-4');
-
-  if (target === 'voices' || target === 'health') {
-    const health = await checkAudioApiHealth(true);
-    return res.json({
-      success: !health.error,
-      target,
-      health,
-      message: health.error
-        ? health.error
-        : `Verified ${health.availableVoiceCount}/${health.totalConfiguredVoices} voice actors, ${health.ttsModelsAvailable.length} TTS models, and ${health.lyriaModelsAvailable.length} Lyria models.`,
-    });
-  }
-
-  if (target === 'tts') {
-    try {
-      const result = await generateSpeechAudio({
-        text: 'Vizora Audio connectivity test successful.',
-        voice: 'Algieba',
-        voiceProfileId: 'male_professional_narrator',
-        style: 'professional',
-        language: 'English',
-        mode: 'single',
-        usePreviewCache: true,
-      });
-      updateProviderStatus('gemini_tts', 'connected');
-      recordAudioMonitorSuccess('tts', result.model, result.voiceActorName);
-      return res.json({
-        success: true,
-        target: 'tts',
-        model: result.model,
-        voice: result.voiceActorName,
-        cacheHit: Boolean(result.cacheHit),
-        message: `TTS connectivity test succeeded (${result.model} • ${result.voiceActorName}).`,
-      });
-    } catch (err: any) {
-      const classified = classifyGoogleApiError(err, 'Admin TTS Test');
-      updateProviderStatus('gemini_tts', 'api_error', classified.message);
-      recordAudioMonitorFailure('tts', 'gemini-3.8-flash-lite-tts', classified.httpStatus, classified.category, classified.message, classified.adminDiagnostic);
-      return res.status(classified.httpStatus).json({
-        success: false,
-        target: 'tts',
-        errorCategory: classified.category,
-        error: classified.message,
-        adminDiagnostic: classified.adminDiagnostic,
-      });
-    }
-  }
-
-  if (target === 'music') {
-    try {
-      const result = await generateMusicTrack({
-        prompt: 'Short soft ambient synth chord connectivity check.',
-        presetId: 'background_music',
-        model,
-        outputFormat: 'wav',
-      });
-      updateProviderStatus('lyria_music', 'connected');
-      recordAudioMonitorSuccess('music', result.model);
-      return res.json({
-        success: true,
-        target: 'music',
-        model: result.model,
-        bytes: result.audioBuffer.length,
-        message: `Music API connectivity test succeeded (${result.model}, ${result.audioBuffer.length} bytes).`,
-      });
-    } catch (err: any) {
-      const classified = classifyGoogleApiError(err, `Admin Music Test (${model})`);
-      updateProviderStatus('lyria_music', 'api_error', classified.message);
-      recordAudioMonitorFailure('music', model, classified.httpStatus, classified.category, classified.message, classified.adminDiagnostic);
-      return res.status(classified.httpStatus).json({
-        success: false,
-        target: 'music',
-        model,
-        errorCategory: classified.category,
-        error: classified.message,
-        adminDiagnostic: classified.adminDiagnostic,
-      });
-    }
-  }
-
-  return res.status(400).json({ success: false, error: `Unknown test target "${target}".` });
 });
 
 app.put('/api/admin/settings', requireAdmin, requireRole('admin', 'super_admin'), (req, res) => {

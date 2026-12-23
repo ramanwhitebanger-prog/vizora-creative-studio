@@ -301,9 +301,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
       a.href = item.previewUrl;
       const ext =
         item.projectType === 'audio'
-          ? item.mimeType?.includes('mpeg') ||
-            item.mimeType?.includes('mp3') ||
-            item.previewUrl.startsWith('data:audio/mpeg') ||
+          ? item.previewUrl.startsWith('data:audio/mpeg') ||
             item.previewUrl.startsWith('data:audio/mp3')
             ? 'mp3'
             : 'wav'
@@ -1723,48 +1721,11 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                               </span>
                               <span>•</span>
                               <span>{item.toolName}</span>
-                              {item.voiceActorName && (
-                                <>
-                                  <span>•</span>
-                                  <span className="font-semibold text-purple-700">
-                                    Voice: {item.voiceActorName}
-                                  </span>
-                                </>
-                              )}
-                              {(item.engineLabel || item.engineUsed) && (
-                                <>
-                                  <span>•</span>
-                                  <span className="px-1.5 py-0.5 rounded bg-blue-50 border border-blue-200 text-blue-800 text-[10px] font-semibold">
-                                    {item.engineLabel || item.engineUsed}
-                                  </span>
-                                </>
-                              )}
-                              {item.language && (
-                                <>
-                                  <span>•</span>
-                                  <span>{item.language}</span>
-                                </>
-                              )}
-                              {item.modelName && (
-                                <>
-                                  <span>•</span>
-                                  <span className="font-mono text-[10px] text-slate-600">
-                                    {item.modelName}
-                                  </span>
-                                </>
-                              )}
-                              {typeof item.durationSec === 'number' && (
-                                <>
-                                  <span>•</span>
-                                  <span>{item.durationSec.toFixed(1)}s</span>
-                                </>
-                              )}
                               <span>•</span>
                               <span>{new Date(item.createdAt).toLocaleString()}</span>
                               <span>•</span>
                               <span className="font-semibold text-slate-700">
                                 {item.usedCredits} Credits
-                                {item.creditStatus ? ` (${item.creditStatus})` : ''}
                               </span>
                             </div>
 
