@@ -1,6 +1,9 @@
 import fs from 'fs';
 import path from 'path';
+import { Readable } from 'stream';
+import { pipeline } from 'stream/promises';
 import { spawn, spawnSync } from 'child_process';
+import { Mp3Encoder } from '@breezystack/lamejs';
 import sherpa_onnx from 'sherpa-onnx-node';
 import {
   findFreeTtsStyle,
@@ -14,13 +17,22 @@ import {
 import { ipaToCodepoints, splitIntoSentences, textToKokoroIpa } from './indicPhonemizer.ts';
 
 const MODEL_FOLDER_NAME = 'kokoro-int8-multi-lang-v1_0';
-const MODEL_ARCHIVE_URL =
-  'https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_0.tar.bz2';
-const ALLOWED_MODEL_DOWNLOAD_HOSTS = new Set([
-  'github.com',
-  'objects.githubusercontent.com',
-  'release-assets.githubusercontent.com',
-]);
+const MODEL_REPO_BASE_URL =
+  'https://huggingface.co/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main';
+const REQUIRED_MODEL_FILES: Array<{ name: string; minBytes: number }> = [
+  { name: 'tokens.txt', minBytes: 200 },
+  { name: 'voices.bin', minBytes: 20_000_000 },
+  { name: 'model.int8.onnx', minBytes: 100_000_000 },
+];
+
+function isAllowedModelDownloadHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return (
+    h === 'huggingface.co' ||
+    h.endsWith('.huggingface.co') ||
+    h.endsWith('.hf.co')
+  );
+}
 
 const DEFAULT_SAMPLE_RATE = 24_000;
 const FFMPEG_BIN = fs.existsSync('/usr/bin/ffmpeg') ? '/usr/bin/ffmpeg' : 'ffmpeg';
@@ -87,8 +99,12 @@ function resolveExistingModelDir(): string | null {
 }
 
 function hasEspeakBinary(): boolean {
-  const res = spawnSync('which', ['espeak-ng'], { encoding: 'utf8' });
-  return res.status === 0 && Boolean(res.stdout.trim());
+  try {
+    const res = spawnSync('which', ['espeak-ng'], { encoding: 'utf8' });
+    return res.status === 0 && Boolean(res.stdout && res.stdout.trim());
+  } catch {
+    return false;
+  }
 }
 
 function hasFfmpegBinary(): boolean {
@@ -125,73 +141,79 @@ function validateSelfHostedFallbackUrl(rawUrl: string): URL | null {
   }
 }
 
-async function downloadModelArchiveSafely(targetBaseDir: string): Promise<string> {
-  const finalDir = path.join(targetBaseDir, MODEL_FOLDER_NAME);
-  if (hasValidModelFiles(finalDir)) return finalDir;
+async function downloadSingleModelFile(
+  fileName: string,
+  minBytes: number,
+  destDir: string
+): Promise<void> {
+  const resolvedDest = path.resolve(destDir);
+  const finalPath = path.resolve(resolvedDest, fileName);
+  if (!finalPath.startsWith(resolvedDest + path.sep)) {
+    throw new Error(`Unsafe model file path: ${fileName}`);
+  }
+  if (fs.existsSync(finalPath) && fs.statSync(finalPath).size >= minBytes) {
+    return;
+  }
 
-  fs.mkdirSync(targetBaseDir, { recursive: true });
-  const archivePath = path.join(targetBaseDir, `${MODEL_FOLDER_NAME}.tar.bz2.part`);
-
-  const urlObj = new URL(MODEL_ARCHIVE_URL);
-  if (!ALLOWED_MODEL_DOWNLOAD_HOSTS.has(urlObj.hostname)) {
+  const partPath = `${finalPath}.part`;
+  const sourceUrl = `${MODEL_REPO_BASE_URL}/${encodeURIComponent(fileName)}`;
+  const parsedSource = new URL(sourceUrl);
+  if (parsedSource.protocol !== 'https:' || !isAllowedModelDownloadHost(parsedSource.hostname)) {
     throw new Error('Blocked untrusted TTS model download host.');
   }
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 120_000);
+  const timer = setTimeout(() => controller.abort(), 180_000);
   try {
-    const response = await fetch(MODEL_ARCHIVE_URL, {
+    const response = await fetch(sourceUrl, {
       redirect: 'follow',
       signal: controller.signal,
     });
     if (!response.ok) {
-      throw new Error(`Model download failed (HTTP ${response.status}).`);
+      throw new Error(`Failed to download ${fileName} (HTTP ${response.status}).`);
     }
-    const finalHost = new URL(response.url).hostname;
-    if (!ALLOWED_MODEL_DOWNLOAD_HOSTS.has(finalHost)) {
-      throw new Error(`Redirected to untrusted model host: ${finalHost}`);
+    const finalParsed = new URL(response.url);
+    if (finalParsed.protocol !== 'https:' || !isAllowedModelDownloadHost(finalParsed.hostname)) {
+      throw new Error(`Redirected to untrusted model host: ${finalParsed.hostname}`);
     }
-    const arrayBuf = await response.arrayBuffer();
-    fs.writeFileSync(archivePath, Buffer.from(arrayBuf));
+    if (!response.body) {
+      throw new Error(`Empty response body while downloading ${fileName}.`);
+    }
+
+    const expectedLen = Number(response.headers.get('content-length') || '0');
+    const writeStream = fs.createWriteStream(partPath);
+    await pipeline(Readable.fromWeb(response.body as any), writeStream);
+
+    const actualSize = fs.statSync(partPath).size;
+    if (actualSize < minBytes || (expectedLen > 0 && actualSize !== expectedLen)) {
+      throw new Error(
+        `Downloaded ${fileName} is incomplete (${actualSize} bytes, expected >= ${minBytes}).`
+      );
+    }
+    fs.renameSync(partPath, finalPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
+    } catch {
+      // ignore cleanup errors
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
   }
+}
 
-  // Safely extract with Python stdlib tarfile (checks member paths against traversal)
-  await new Promise<void>((resolve, reject) => {
-    const pyScript = [
-      'import sys, os, tarfile',
-      'archive, dest = sys.argv[1], os.path.abspath(sys.argv[2])',
-      'with tarfile.open(archive, "r:bz2") as tf:',
-      '    for m in tf.getmembers():',
-      '        target = os.path.abspath(os.path.join(dest, m.name))',
-      '        if not target.startswith(dest + os.sep):',
-      '            raise ValueError("Unsafe archive path: " + m.name)',
-      '    tf.extractall(dest)',
-    ].join('\n');
-    const child = spawn('python3', ['-c', pyScript, archivePath, targetBaseDir], {
-      shell: false,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    let stderr = '';
-    child.stderr.on('data', (d) => {
-      stderr += String(d);
-    });
-    child.on('error', reject);
-    child.on('close', (code) => {
-      try {
-        if (fs.existsSync(archivePath)) fs.unlinkSync(archivePath);
-      } catch {
-        // ignore cleanup errors
-      }
-      if (code === 0 && hasValidModelFiles(finalDir)) {
-        resolve();
-      } else {
-        reject(new Error(`Model extraction failed (code ${code}): ${stderr.slice(0, 240)}`));
-      }
-    });
-  });
+async function downloadModelFilesDirectly(targetBaseDir: string): Promise<string> {
+  const finalDir = path.join(targetBaseDir, MODEL_FOLDER_NAME);
+  if (hasValidModelFiles(finalDir)) return finalDir;
 
+  fs.mkdirSync(finalDir, { recursive: true });
+  for (const file of REQUIRED_MODEL_FILES) {
+    await downloadSingleModelFile(file.name, file.minBytes, finalDir);
+  }
+  if (!hasValidModelFiles(finalDir)) {
+    throw new Error('Model directory is missing required Kokoro-82M files after download.');
+  }
   return finalDir;
 }
 
@@ -208,7 +230,7 @@ async function ensureKokoroLoaded(): Promise<{
     try {
       let modelDir = resolveExistingModelDir();
       if (!modelDir) {
-        modelDir = await downloadModelArchiveSafely('/tmp/vizora-tts-models');
+        modelDir = await downloadModelFilesDirectly('/tmp/vizora-tts-models');
       }
       const tokensPath = path.join(modelDir, 'tokens.txt');
       const validChars = parseTokensFile(tokensPath);
@@ -308,10 +330,47 @@ function buildMasteringFilter(
   return filters.join(',');
 }
 
+function encodeWavBufferToMp3PureJs(wavBuf: Buffer): Buffer | null {
+  try {
+    if (wavBuf.length < 44 || wavBuf.toString('ascii', 0, 4) !== 'RIFF') return null;
+    const sampleRate = wavBuf.readUInt32LE(24) || DEFAULT_SAMPLE_RATE;
+    const channels = Math.max(1, Math.min(2, wavBuf.readUInt16LE(22) || 1));
+    const numSamples = Math.floor((wavBuf.length - 44) / 2);
+    if (numSamples <= 0) return null;
+
+    const pcm = new Int16Array(numSamples);
+    for (let i = 0; i < numSamples; i++) {
+      pcm[i] = wavBuf.readInt16LE(44 + i * 2);
+    }
+
+    const encoder = new Mp3Encoder(channels, sampleRate, 128);
+    const mp3Chunks: Uint8Array[] = [];
+    const blockSize = 1152;
+    for (let i = 0; i < pcm.length; i += blockSize) {
+      const encoded = encoder.encodeBuffer(pcm.subarray(i, i + blockSize));
+      if (encoded.length > 0) mp3Chunks.push(new Uint8Array(encoded));
+    }
+    const tail = encoder.flush();
+    if (tail.length > 0) mp3Chunks.push(new Uint8Array(tail));
+    const out = Buffer.concat(mp3Chunks.map((c) => Buffer.from(c)));
+    return out.length > 256 ? out : null;
+  } catch {
+    return null;
+  }
+}
+
 async function masterWavToMp3(
   wavBuf: Buffer,
   filterChain: string
 ): Promise<{ buffer: Buffer; mimeType: string; format: 'mp3' | 'wav' }> {
+  const fallbackEncode = (): { buffer: Buffer; mimeType: string; format: 'mp3' | 'wav' } => {
+    const pureMp3 = encodeWavBufferToMp3PureJs(wavBuf);
+    if (pureMp3) {
+      return { buffer: pureMp3, mimeType: 'audio/mpeg', format: 'mp3' };
+    }
+    return { buffer: wavBuf, mimeType: 'audio/wav', format: 'wav' };
+  };
+
   return new Promise((resolve) => {
     const args = [
       '-hide_banner',
@@ -337,20 +396,23 @@ async function masterWavToMp3(
 
     const child = spawn(FFMPEG_BIN, args, { shell: false, stdio: ['pipe', 'pipe', 'pipe'] });
     const outChunks: Buffer[] = [];
-    let failed = false;
+    let settled = false;
+    const finish = (result: { buffer: Buffer; mimeType: string; format: 'mp3' | 'wav' }) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
 
     child.stdout.on('data', (chunk: Buffer) => outChunks.push(chunk));
     child.on('error', () => {
-      failed = true;
-      resolve({ buffer: wavBuf, mimeType: 'audio/wav', format: 'wav' });
+      finish(fallbackEncode());
     });
     child.on('close', (code) => {
-      if (failed) return;
       const mp3Buf = Buffer.concat(outChunks);
       if (code === 0 && mp3Buf.length > 256) {
-        resolve({ buffer: mp3Buf, mimeType: 'audio/mpeg', format: 'mp3' });
+        finish({ buffer: mp3Buf, mimeType: 'audio/mpeg', format: 'mp3' });
       } else {
-        resolve({ buffer: wavBuf, mimeType: 'audio/wav', format: 'wav' });
+        finish(fallbackEncode());
       }
     });
 
