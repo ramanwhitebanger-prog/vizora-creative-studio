@@ -13,18 +13,7 @@ const VALID_IMAGE_ASPECT_RATIOS = new Set([
   '21:9',
 ]);
 
-const VALID_TTS_VOICES = new Set([
-  'Algieba',
-  'Charon',
-  'Fenrir',
-  'Puck',
-  'Orus',
-  'Kore',
-  'Aoede',
-  'Leda',
-  'Despina',
-  'Sulafat',
-]);
+const VALID_TTS_VOICES = new Set(['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr']);
 
 const ALLOWED_IMAGE_MIMES = new Set([
   'image/png',
@@ -504,15 +493,11 @@ export async function generateSpeechAudio(params: {
   if (!clients) throw new Error('GEMINI_API_KEY is not configured on the server.');
 
   const cleanText = params.text.trim();
-  if (!cleanText) {
-    throw new Error('Speech text cannot be empty.');
-  }
-
-  const requestedVoice = String(params.voice || 'Algieba').trim();
-  const cleanVoice = VALID_TTS_VOICES.has(requestedVoice) ? requestedVoice : 'Algieba';
+  const cleanVoice = VALID_TTS_VOICES.has(String(params.voice || ''))
+    ? String(params.voice)
+    : 'Kore';
   const cleanStyle = String(params.style || 'Clear, studio-grade narrator').trim();
-  const cleanLanguage = String(params.language || 'English').trim();
-  const bcp47 = mapLanguageToBcp47(cleanLanguage);
+  const bcp47 = mapLanguageToBcp47(params.language || 'English');
 
   if (params.mode === 'dialogue') {
     const rawLines = cleanText
@@ -537,7 +522,7 @@ export async function generateSpeechAudio(params: {
     if (distinctSpeakers.length === 1) {
       distinctSpeakers.push(distinctSpeakers[0] === 'Sam' ? 'Alex' : 'Sam');
     }
-    const voicePool = [cleanVoice, cleanVoice === 'Kore' ? 'Algieba' : 'Kore'];
+    const voicePool = [cleanVoice, cleanVoice === 'Puck' ? 'Kore' : 'Puck'];
     const speakerConfigs = distinctSpeakers.map((sp, i) => ({
       speaker: sp,
       voice: voicePool[i % voicePool.length],
@@ -554,7 +539,7 @@ export async function generateSpeechAudio(params: {
           {
             type: 'speech_metadata' as const,
             speaker: assignedSpeaker,
-            style: `${cleanStyle}. Spoken language: ${cleanLanguage}`,
+            style: `${cleanStyle}. Language: ${params.language || 'English'}`,
           },
         ],
       };
@@ -599,7 +584,7 @@ export async function generateSpeechAudio(params: {
             annotations: [
               {
                 type: 'speech_metadata',
-                style: `${cleanStyle}. Spoken language: ${cleanLanguage}`,
+                style: `${cleanStyle}. Language: ${params.language || 'English'}`,
               },
             ],
           },
@@ -865,39 +850,49 @@ export async function generateOrEditImage(params: {
 export async function generateMusicTrack(params: {
   prompt: string;
   mood?: string;
-}): Promise<{ audioDataUrl: string; lyrics: string; model: string }> {
+}): Promise<{ audioDataUrl: string; lyrics: string; mimeType: string }> {
   const clients = getGeminiClients();
   if (!clients) throw new Error('GEMINI_API_KEY is not configured on the server.');
 
-  const styleHint = params.mood ? `Style/mood: ${params.mood}.` : '';
-  const fullPrompt = `${params.prompt.trim()}\n${styleHint}`.trim();
+  const mood = String(params.mood || 'commercial').trim();
+  const fullPrompt = `Generate a 30-second ${mood} background music track: ${params.prompt.trim()}`;
 
-  const interaction: any = await withGeminiRetry(
-    () =>
-      clients.mediaBetaAi.interactions.create(
-        {
-          model: 'lyria-3-clip-preview',
-          input: fullPrompt,
-          store: false,
-        } as any,
-        {
-          timeout_ms: 120_000,
-          ...NO_SDK_RETRY,
+  const response = await clients.mediaBetaAi.models.generateContentStream({
+    model: 'lyria-3-clip-preview',
+    contents: fullPrompt,
+  });
+
+  const audioChunks: Buffer[] = [];
+  let lyrics = '';
+  let mimeType = 'audio/mpeg';
+
+  for await (const chunk of response) {
+    const parts = chunk.candidates?.[0]?.content?.parts;
+    if (!parts) continue;
+    for (const part of parts) {
+      if (part.inlineData?.data) {
+        if (audioChunks.length === 0 && part.inlineData.mimeType) {
+          mimeType = part.inlineData.mimeType;
         }
-      ),
-    1
-  );
-
-  const audio = extractInteractionAudio(interaction);
-  const lyrics = extractInteractionText(interaction);
-  if (!audio?.data) {
-    throw new Error('Music generation model did not return audio output.');
+        audioChunks.push(Buffer.from(part.inlineData.data, 'base64'));
+      }
+      if (part.text) {
+        lyrics += part.text;
+      }
+    }
   }
 
+  if (audioChunks.length === 0) {
+    throw new Error(
+      'Lyria model did not return audio data. A billing-enabled GEMINI_API_KEY is required.'
+    );
+  }
+
+  const audioBase64 = Buffer.concat(audioChunks).toString('base64');
   return {
-    audioDataUrl: `data:${audio.mimeType || 'audio/mpeg'};base64,${audio.data}`,
-    lyrics,
-    model: 'lyria-3-clip-preview',
+    audioDataUrl: `data:${mimeType};base64,${audioBase64}`,
+    lyrics: lyrics.trim(),
+    mimeType,
   };
 }
 

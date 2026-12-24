@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Wand2,
   Sparkles,
@@ -19,7 +19,6 @@ import {
   ExternalLink,
   ShieldAlert,
   Film,
-  Music,
 } from 'lucide-react';
 import { AIProject, AspectRatio, ProjectType } from '../../types';
 import {
@@ -29,19 +28,13 @@ import {
   useVizoraStore,
 } from '../../lib/store';
 import { safeFetchJson } from '../../lib/http';
-
-const VOICE_OPTIONS = [
-  { id: 'Algieba', label: 'Algieba (Male — Calm & Professional)' },
-  { id: 'Charon', label: 'Charon (Male — Deep & Informative)' },
-  { id: 'Fenrir', label: 'Fenrir (Male — Energetic & Bold)' },
-  { id: 'Puck', label: 'Puck (Male — Friendly & Upbeat)' },
-  { id: 'Orus', label: 'Orus (Male — Firm & Authoritative)' },
-  { id: 'Kore', label: 'Kore (Female — Clear & Professional)' },
-  { id: 'Aoede', label: 'Aoede (Female — Warm & Conversational)' },
-  { id: 'Leda', label: 'Leda (Female — Youthful & Energetic)' },
-  { id: 'Despina', label: 'Despina (Female — Smooth & Expressive)' },
-  { id: 'Sulafat', label: 'Sulafat (Female — Soft & Storytelling)' },
-] as const;
+import {
+  FREE_TTS_LANGUAGES,
+  FREE_TTS_STYLES,
+  FREE_TTS_VOICES,
+  normalizeFreeTtsLanguage,
+  type FreeTtsGender,
+} from '../../lib/freeTtsCatalog';
 
 interface AIToolsStudioProps {
   initialCategory?: 'image' | 'video' | 'audio' | 'content';
@@ -51,6 +44,10 @@ interface AIToolsStudioProps {
   onOpenInEditor?: (type: ProjectType, payload?: any) => void;
   onNavigate?: (tab: string) => void;
 }
+
+
+const VOICE_OPTIONS = FREE_TTS_VOICES;
+const VOICE_STYLES = FREE_TTS_STYLES;
 
 export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
   initialCategory,
@@ -70,11 +67,12 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
   const [language, setLanguage] = useState<string>('English');
   const [context, setContext] = useState<string>('');
   const [aspectRatio, setAspectRatio] = useState<AspectRatio>('1:1');
-
-  // Voice & Music Controls
-  const [selectedVoice, setSelectedVoice] = useState<string>('Algieba');
-  const [voiceStyle, setVoiceStyle] = useState<string>('friendly');
-  const [musicMood, setMusicMood] = useState<string>('commercial');
+  const [voiceName, setVoiceName] = useState<string>(VOICE_OPTIONS[0].id);
+  const [voiceGenderFilter, setVoiceGenderFilter] = useState<'all' | FreeTtsGender>('all');
+  const [voiceStyle, setVoiceStyle] = useState<string>(VOICE_STYLES[0].id);
+  const [isPreviewingVoice, setIsPreviewingVoice] = useState<boolean>(false);
+  const [outputAudioFormat, setOutputAudioFormat] = useState<'mp3' | 'wav'>('mp3');
+  const [outputAudioMeta, setOutputAudioMeta] = useState<string | null>(null);
 
   // Uploaded media for Image-to-Image / BG removal / Audio transcription
   const [uploadedImageBase64, setUploadedImageBase64] = useState<string | null>(null);
@@ -84,7 +82,6 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
   const [uploadedFileName, setUploadedFileName] = useState<string>('');
 
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
-  const inFlightRef = useRef<boolean>(false);
   const [outputResult, setOutputResult] = useState<string | null>(null);
   const [outputSrt, setOutputSrt] = useState<string | null>(null);
   const [outputAudioUrl, setOutputAudioUrl] = useState<string | null>(null);
@@ -118,8 +115,65 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
   const currentToolObj =
     aiTools.find((t) => t.toolId === selectedTool) || categoryTools[0] || aiTools[0];
   const isAdminSession = Boolean(getAdminAuthToken()) || user.role === 'admin';
-  const requiredCredits = currentToolObj ? currentToolObj.creditCost : 1;
+  const isTtsTool =
+    currentToolObj?.toolId === 'ai_voice_gen' || currentToolObj?.toolId === 'ai_dialogue_gen';
+  const requiredCredits = isTtsTool ? 0 : currentToolObj ? currentToolObj.creditCost : 1;
   const isFavourite = (user.favouriteTools || []).includes(currentToolObj.toolId);
+
+  const filteredVoices =
+    voiceGenderFilter === 'all'
+      ? VOICE_OPTIONS
+      : VOICE_OPTIONS.filter((v) => v.gender === voiceGenderFilter);
+
+  const handleBrowserVoiceFallback = () => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+      setErrorMsg('Browser speech playback is not supported on this device.');
+      return;
+    }
+    const textToSpeak = prompt.trim();
+    if (!textToSpeak) return;
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(textToSpeak);
+    const normLang = normalizeFreeTtsLanguage(language);
+    utter.lang = normLang === 'English' ? 'en-IN' : 'hi-IN';
+    const voices = window.speechSynthesis.getVoices();
+    const match = voices.find((v) =>
+      v.lang.toLowerCase().startsWith(normLang === 'English' ? 'en' : 'hi')
+    );
+    if (match) utter.voice = match;
+    window.speechSynthesis.speak(utter);
+    setNotification('Playing via built-in browser voice (free offline playback, not MP3).');
+  };
+
+  const handlePreviewVoice = async () => {
+    setIsPreviewingVoice(true);
+    setErrorMsg(null);
+    try {
+      const { ok, data, error } = await safeFetchJson('/api/tts/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          voiceId: voiceName,
+          style: voiceStyle,
+          language: normalizeFreeTtsLanguage(language),
+        }),
+      });
+      if (!ok || !data?.success || !data?.audioDataUrl) {
+        setErrorMsg(data?.error || error || 'Preview unavailable right now.');
+        return;
+      }
+      const audio = new Audio(data.audioDataUrl);
+      await audio.play().catch(() => {
+        setOutputAudioUrl(data.audioDataUrl);
+        setOutputAudioFormat(data.format === 'wav' ? 'wav' : 'mp3');
+      });
+      setNotification(`Previewing ${data.voiceName} (Free • 0 Credits)`);
+    } catch {
+      setErrorMsg('Could not preview voice right now.');
+    } finally {
+      setIsPreviewingVoice(false);
+    }
+  };
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>, acceptType: 'image' | 'audio') => {
     const file = e.target.files?.[0];
@@ -188,8 +242,6 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
       return;
     }
 
-    if (inFlightRef.current || isProcessing) return;
-    inFlightRef.current = true;
     setIsProcessing(true);
     setErrorMsg(null);
     setErrorStatus(null);
@@ -379,7 +431,7 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
         return;
       }
 
-      // 1c. AI Music (Lyria 3 Clip Preview)
+      // 1c. AI Music (Lyria) Route
       if (toolId === 'ai_music_gen') {
         const { ok, data, error } = await safeFetchJson('/api/ai/music', {
           method: 'POST',
@@ -387,7 +439,7 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
           body: JSON.stringify({
             ...baseAuthPayload,
             prompt,
-            mood: musicMood || context || 'commercial',
+            mood: context || 'commercial',
           }),
         });
         if (!ok || !data?.success) {
@@ -404,7 +456,6 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
           setErrorStatus(data?.status || 'api_error');
           setErrorMsg(data?.error || error || 'AI Music generation failed.');
           setIsProcessing(false);
-          inFlightRef.current = false;
           return;
         }
         store.syncCreditsFromServer(
@@ -412,99 +463,89 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
           'deduction',
           currentToolObj.toolName,
           -data.creditsUsed,
-          `AI Music: ${prompt.slice(0, 28)}`
+          `AI Music: ${prompt.slice(0, 32)}`
         );
         setOutputAudioUrl(data.audioDataUrl);
-        setOutputResult(data.lyrics || `Generated ${musicMood} music track.`);
+        setOutputResult(data.lyrics || 'Generated custom AI music soundtrack.');
         store.addMediaItem({
-          title: `AI Music: ${prompt.slice(0, 22)}`,
+          title: `AI Music: ${prompt.slice(0, 26)}`,
           mediaType: 'audio',
           sourceStudio: 'ai',
           fileFormat: 'mp3',
           url: data.audioDataUrl,
-          sizeMB: 1.8,
-          tags: ['music', musicMood],
+          sizeMB: 1.5,
+          tags: ['music', 'lyria'],
         });
         if (data.historyItem) store.addGenerationHistory(data.historyItem);
-        setNotification(
-          isAdminSession || data.creditsUsed === 0
-            ? 'Music track generated (Admin Unlimited Credits).'
-            : `Music track generated! ${data.creditsUsed} Credits deducted.`
-        );
+        setNotification(`Music track generated! ${data.creditsUsed} Credits deducted.`);
         setIsProcessing(false);
-        inFlightRef.current = false;
         return;
       }
 
-      // 2. TTS Voiceover & Multi-Speaker Dialogue Route
+      // 2. Free Open-Source TTS Voiceover & Multi-Speaker Dialogue Route
       if (toolId === 'ai_voice_gen' || toolId === 'ai_dialogue_gen') {
         const ttsMode = toolId === 'ai_dialogue_gen' ? 'dialogue' : 'single';
+        const normLang = normalizeFreeTtsLanguage(language);
         const { ok, data, error } = await safeFetchJson('/api/ai/tts', {
           method: 'POST',
           headers: authHeaders,
           body: JSON.stringify({
             ...baseAuthPayload,
             text: prompt,
-            voice: selectedVoice,
+            voice: voiceName,
+            voiceId: voiceName,
             style: voiceStyle,
-            language,
+            language: normLang,
             mode: ttsMode,
           }),
         });
         if (!ok || !data?.success) {
-          if (typeof data?.creditsBalance === 'number') {
-            store.syncCreditsFromServer(
-              data.creditsBalance,
-              data.refunded ? 'refund' : undefined,
-              currentToolObj.toolName,
-              data.refunded ? 0 : undefined,
-              data.error
-            );
-          }
           if (data?.historyItem) store.addGenerationHistory(data.historyItem);
-          setErrorStatus(data?.status || 'api_error');
-          setErrorMsg(data?.error || error || 'Voice generation failed.');
+          setErrorStatus(data?.status || 'engine_unavailable');
+          setErrorMsg(data?.error || error || 'Free voice generation failed (0 credits deducted).');
           setIsProcessing(false);
-          inFlightRef.current = false;
           return;
         }
 
-        store.syncCreditsFromServer(
-          data.creditsBalance,
-          'deduction',
-          currentToolObj.toolName,
-          -data.creditsUsed,
-          ttsMode === 'dialogue'
-            ? `Dialogue (${selectedVoice} • ${language})`
-            : `TTS (${selectedVoice} • ${language})`
-        );
+        const audioFmt: 'mp3' | 'wav' = data.format === 'wav' ? 'wav' : 'mp3';
+        const chosenVoiceLabel =
+          data.voiceName || VOICE_OPTIONS.find((v) => v.id === voiceName)?.displayName || voiceName;
         setOutputAudioUrl(data.audioDataUrl);
+        setOutputAudioFormat(audioFmt);
+        setOutputAudioMeta(
+          `${data.providerName || 'Kokoro-82M Open-Source'} • ${data.license || 'Apache-2.0'} • ${audioFmt.toUpperCase()}${
+            data.fallbackUsed ? ' (Auto Backup)' : ''
+          }${data.durationSec ? ` • ${data.durationSec}s` : ''}`
+        );
         setOutputResult(
           ttsMode === 'dialogue'
-            ? `Multi-speaker dialogue generated with ${selectedVoice} (${language}).`
-            : `Voiceover generated with ${selectedVoice} (${language}, ${voiceStyle}).`
+            ? `Free ${audioFmt.toUpperCase()} multi-speaker dialogue generated (${normLang}).`
+            : `Free ${audioFmt.toUpperCase()} voiceover generated using ${chosenVoiceLabel} (${normLang}).`
         );
         const aiProj: AIProject = {
           id: `proj_ai_${Date.now()}`,
           userId: user.id,
           title:
             ttsMode === 'dialogue'
-              ? `Dialogue (${selectedVoice}): ${prompt.slice(0, 22)}`
-              : `Voiceover (${selectedVoice}): ${prompt.slice(0, 22)}`,
+              ? `Dialogue: ${prompt.slice(0, 24)}`
+              : `Voiceover (${chosenVoiceLabel}): ${prompt.slice(0, 24)}`,
           type: 'ai',
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
-          sizeMB: 1.2,
+          sizeMB: 0.4,
           isDraft: false,
           data: {
             tool: currentToolObj.toolName,
             toolId,
             category: 'audio',
             prompt,
-            language,
-            outputResult: `Voiceover (${selectedVoice} • ${language})`,
+            language: normLang,
+            outputResult:
+              ttsMode === 'dialogue'
+                ? `Free Multi-Speaker Dialogue (${normLang})`
+                : `Free Voiceover (${chosenVoiceLabel})`,
             outputAudioUrl: data.audioDataUrl,
-            creditsUsed: data.creditsUsed,
+            creditsUsed: 0,
           },
         };
         store.saveProject(aiProj);
@@ -512,19 +553,16 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
           title: aiProj.title,
           mediaType: 'audio',
           sourceStudio: 'ai',
-          fileFormat: 'wav',
+          fileFormat: audioFmt,
           url: data.audioDataUrl,
-          sizeMB: 1.2,
-          tags: ['tts', ttsMode, language.toLowerCase(), selectedVoice.toLowerCase()],
+          sizeMB: 0.4,
+          tags: ['tts', 'free', ttsMode, normLang.toLowerCase()],
         });
         if (data.historyItem) store.addGenerationHistory({ ...data.historyItem, projectId: aiProj.id });
         setNotification(
-          isAdminSession || data.creditsUsed === 0
-            ? 'Voice audio ready (Admin Unlimited Credits).'
-            : `Voice audio ready! ${data.creditsUsed} Credits deducted.`
+          `Free ${audioFmt.toUpperCase()} voice audio ready! (0 Credits deducted)`
         );
         setIsProcessing(false);
-        inFlightRef.current = false;
         return;
       }
 
@@ -763,7 +801,6 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
       setErrorMsg(err?.message || 'Unable to reach AI processing server.');
     } finally {
       setIsProcessing(false);
-      inFlightRef.current = false;
     }
   };
 
@@ -933,7 +970,7 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
             {errorMsg && (
               <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div className="flex items-start gap-2.5">
-                  {errorStatus === 'configuration_required' || errorStatus === 'billing_required' ? (
+                  {errorStatus === 'configuration_required' ? (
                     <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
                   ) : (
                     <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />
@@ -942,11 +979,9 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
                     <p className="font-bold uppercase text-[10px] tracking-wider">
                       {errorStatus === 'configuration_required'
                         ? 'Configuration Required'
-                        : errorStatus === 'billing_required'
-                        ? 'Quota / Billing Required'
                         : errorStatus === 'insufficient_credits'
                         ? 'Subscription or Credits Required'
-                        : 'API Error'}
+                        : 'API Error • Credits Protected'}
                     </p>
                     <p>{errorMsg}</p>
                   </div>
@@ -1031,126 +1066,167 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
             </div>
 
             {/* Dynamic Tool Parameters */}
-            {currentToolObj.toolId === 'ai_voice_gen' ||
-            currentToolObj.toolId === 'ai_dialogue_gen' ? (
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1 flex items-center gap-1">
-                    <Mic className="w-3.5 h-3.5 text-purple-600" />
-                    AI Voice
-                  </label>
-                  <select
-                    value={selectedVoice}
-                    onChange={(e) => setSelectedVoice(e.target.value)}
-                    className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 bg-white"
-                  >
-                    {VOICE_OPTIONS.map((v) => (
-                      <option key={v.id} value={v.id}>
-                        {v.label}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1 flex items-center gap-1">
+                  <Languages className="w-3.5 h-3.5 text-blue-600" />
+                  Target Language
+                </label>
+                <select
+                  value={isTtsTool ? normalizeFreeTtsLanguage(language) : language}
+                  onChange={(e) => setLanguage(e.target.value)}
+                  className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 bg-white"
+                >
+                  {isTtsTool ? (
+                    FREE_TTS_LANGUAGES.map((l) => (
+                      <option key={l.id} value={l.id}>
+                        {l.label}
                       </option>
-                    ))}
-                  </select>
-                </div>
+                    ))
+                  ) : (
+                    <>
+                      <option value="English">English</option>
+                      <option value="Hindi (हिंदी)">Hindi (हिंदी)</option>
+                      <option value="Hinglish (Conversational)">Hinglish (Conversational)</option>
+                      <option value="Hindi & English (Bilingual)">Hindi & English (Bilingual)</option>
+                    </>
+                  )}
+                </select>
+              </div>
 
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1 flex items-center gap-1">
-                    <Languages className="w-3.5 h-3.5 text-blue-600" />
-                    Language
-                  </label>
-                  <select
-                    value={language}
-                    onChange={(e) => setLanguage(e.target.value)}
-                    className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 bg-white"
-                  >
-                    <option value="English">English</option>
-                    <option value="Hindi">Hindi (हिन्दी)</option>
-                    <option value="Hinglish">Hinglish (Hindi + English)</option>
-                  </select>
-                </div>
-
+              {activeCategory === 'image' ? (
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Tone / Style
+                    Output Aspect Ratio
+                  </label>
+                  <select
+                    value={aspectRatio}
+                    onChange={(e) => setAspectRatio(e.target.value as AspectRatio)}
+                    className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 bg-white"
+                  >
+                    <option value="1:1">1:1 (Square Post)</option>
+                    <option value="16:9">16:9 (YouTube Thumbnail)</option>
+                    <option value="9:16">9:16 (Reels / Story)</option>
+                    <option value="4:5">4:5 (Instagram Portrait)</option>
+                  </select>
+                </div>
+              ) : isTtsTool ? (
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-xs font-bold text-slate-700">
+                      {currentToolObj.toolId === 'ai_dialogue_gen'
+                        ? 'Primary Host Voice (10M / 10F)'
+                        : 'Voice Actor (10M / 10F Free)'}
+                    </label>
+                    <div className="flex items-center gap-1">
+                      {(['all', 'female', 'male'] as const).map((g) => (
+                        <button
+                          key={g}
+                          type="button"
+                          onClick={() => {
+                            setVoiceGenderFilter(g);
+                            if (g !== 'all') {
+                              const current = VOICE_OPTIONS.find((v) => v.id === voiceName);
+                              if (current && current.gender !== g) {
+                                const first = VOICE_OPTIONS.find((v) => v.gender === g);
+                                if (first) setVoiceName(first.id);
+                              }
+                            }
+                          }}
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold capitalize border ${
+                            voiceGenderFilter === g
+                              ? 'bg-purple-600 text-white border-purple-600'
+                              : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                          }`}
+                        >
+                          {g}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="flex gap-1.5">
+                    <select
+                      value={voiceName}
+                      onChange={(e) => setVoiceName(e.target.value)}
+                      className="flex-1 px-3 py-2 text-xs rounded-xl border border-slate-200 bg-white"
+                    >
+                      {voiceGenderFilter === 'all' ? (
+                        <>
+                          <optgroup label="Female Voices (10)">
+                            {VOICE_OPTIONS.filter((v) => v.gender === 'female').map((v) => (
+                              <option key={v.id} value={v.id}>
+                                {v.displayName} • {v.roleLabel}
+                              </option>
+                            ))}
+                          </optgroup>
+                          <optgroup label="Male Voices (10)">
+                            {VOICE_OPTIONS.filter((v) => v.gender === 'male').map((v) => (
+                              <option key={v.id} value={v.id}>
+                                {v.displayName} • {v.roleLabel}
+                              </option>
+                            ))}
+                          </optgroup>
+                        </>
+                      ) : (
+                        filteredVoices.map((v) => (
+                          <option key={v.id} value={v.id}>
+                            {v.displayName} • {v.roleLabel}
+                          </option>
+                        ))
+                      )}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={handlePreviewVoice}
+                      disabled={isPreviewingVoice}
+                      title="Preview selected voice (Free)"
+                      className="px-2.5 py-2 rounded-xl border border-purple-200 bg-purple-50 hover:bg-purple-100 text-purple-700 text-xs font-bold flex items-center gap-1 disabled:opacity-50"
+                    >
+                      <Volume2 className="w-3.5 h-3.5" />
+                      {isPreviewingVoice ? '...' : 'Try'}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    Style / Tone / Platform Context
+                  </label>
+                  <input
+                    type="text"
+                    value={context}
+                    onChange={(e) => setContext(e.target.value)}
+                    placeholder="e.g. High-CTR, 60s Reel, D2C skincare, Cinematic"
+                    className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200"
+                  />
+                </div>
+              )}
+            </div>
+
+            {isTtsTool && (
+              <div className="space-y-2">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    Voice Delivery Style
                   </label>
                   <select
                     value={voiceStyle}
                     onChange={(e) => setVoiceStyle(e.target.value)}
                     className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 bg-white"
                   >
-                    <option value="friendly">Friendly & Natural</option>
-                    <option value="professional">Professional Narrator</option>
-                    <option value="energetic">Energetic & Ad Style</option>
-                    <option value="cinematic">Cinematic & Deep</option>
-                    <option value="storytelling">Storytelling</option>
-                    <option value="news">News Anchor</option>
+                    {VOICE_STYLES.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.label} — {s.description}
+                      </option>
+                    ))}
                   </select>
                 </div>
-              </div>
-            ) : currentToolObj.toolId === 'ai_music_gen' ? (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1 flex items-center gap-1">
-                    <Music className="w-3.5 h-3.5 text-purple-600" />
-                    Mood / Genre
-                  </label>
-                  <input
-                    type="text"
-                    value={musicMood}
-                    onChange={(e) => setMusicMood(e.target.value)}
-                    placeholder="e.g., Commercial, Lo-fi, Cinematic, Upbeat"
-                    className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 bg-white"
-                  />
-                </div>
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1 flex items-center gap-1">
-                    <Languages className="w-3.5 h-3.5 text-blue-600" />
-                    Target Language
-                  </label>
-                  <select
-                    value={language}
-                    onChange={(e) => setLanguage(e.target.value)}
-                    className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 bg-white"
-                  >
-                    <option value="English">English</option>
-                    <option value="Hindi (हिंदी)">Hindi (हिंदी)</option>
-                    <option value="Hinglish (Conversational)">Hinglish (Conversational)</option>
-                    <option value="Hindi & English (Bilingual)">Hindi & English (Bilingual)</option>
-                  </select>
-                </div>
-
-                {activeCategory === 'image' ? (
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1">
-                      Output Aspect Ratio
-                    </label>
-                    <select
-                      value={aspectRatio}
-                      onChange={(e) => setAspectRatio(e.target.value as AspectRatio)}
-                      className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 bg-white"
-                    >
-                      <option value="1:1">1:1 (Square Post)</option>
-                      <option value="16:9">16:9 (YouTube Thumbnail)</option>
-                      <option value="9:16">9:16 (Reels / Story)</option>
-                      <option value="4:5">4:5 (Instagram Portrait)</option>
-                    </select>
-                  </div>
-                ) : (
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1">
-                      Style / Tone / Platform Context
-                    </label>
-                    <input
-                      type="text"
-                      value={context}
-                      onChange={(e) => setContext(e.target.value)}
-                      placeholder="e.g. High-CTR, 60s Reel, D2C skincare, Cinematic"
-                      className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200"
-                    />
-                  </div>
-                )}
+                <p className="text-[11px] text-slate-500">
+                  100% free open-source engine (Kokoro-82M / Sherpa-ONNX, Apache-2.0) • Exports downloadable MP3 • 0 credits deducted.
+                  {normalizeFreeTtsLanguage(language) !== 'English'
+                    ? ' Hindi & Hinglish use Kokoro’s 4 native Hindi neural base speakers tuned into 10 female + 10 male profiles.'
+                    : ''}
+                </p>
               </div>
             )}
 
@@ -1162,17 +1238,35 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
               {isProcessing ? (
                 <>
                   <RefreshCw className="w-4 h-4 animate-spin" />
-                  Processing via Server AI Engine...
+                  {isTtsTool
+                    ? 'Synthesizing Free MP3 Audio...'
+                    : 'Processing via Server AI Engine...'}
                 </>
               ) : (
                 <>
                   <Sparkles className="w-4 h-4" />
-                  {isAdminSession
+                  {isTtsTool
+                    ? 'Generate Free MP3 Voiceover (0 Credits)'
+                    : isAdminSession
                     ? 'Generate & Auto-Save (Admin Unlimited)'
                     : `Generate & Auto-Save (${requiredCredits} Credits)`}
                 </>
               )}
             </button>
+
+            {isTtsTool && errorMsg && (
+              <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900">
+                <span>Server voice engine unavailable? You can still listen instantly offline (no MP3 file).</span>
+                <button
+                  type="button"
+                  onClick={handleBrowserVoiceFallback}
+                  className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold flex items-center gap-1"
+                >
+                  <Volume2 className="w-3.5 h-3.5" />
+                  Play via Browser Voice
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Output Card */}
@@ -1265,30 +1359,30 @@ export const AIToolsStudio: React.FC<AIToolsStudioProps> = ({
               )}
 
               {outputAudioUrl && (
-                <div className="p-4 rounded-xl bg-purple-50 border border-purple-200 space-y-3">
+                <div className="p-4 rounded-xl bg-purple-50 border border-purple-200 space-y-2">
                   <div className="flex items-center justify-between text-xs font-bold text-purple-900 flex-wrap gap-2">
-                    <span className="flex items-center gap-2">
+                    <span className="flex items-center gap-2 flex-wrap">
                       <Volume2 className="w-4 h-4 text-purple-600" />
                       AI Audio ({currentToolObj.toolName})
+                      {outputAudioMeta && (
+                        <span className="text-[10px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
+                          {outputAudioMeta}
+                        </span>
+                      )}
                     </span>
-                    <div className="flex items-center flex-wrap gap-2">
+                    <div className="flex items-center gap-2">
                       <a
                         href={outputAudioUrl}
-                        download={`vizora_audio_${Date.now()}.${
-                          outputAudioUrl.startsWith('data:audio/wav') ? 'wav' : 'mp3'
+                        download={`vizora_voice_${Date.now()}.${
+                          outputAudioUrl.startsWith('data:audio/wav')
+                            ? 'wav'
+                            : outputAudioFormat || 'mp3'
                         }`}
-                        className="px-2.5 py-1 rounded-lg bg-purple-700 hover:bg-purple-800 text-white text-xs font-bold flex items-center gap-1"
+                        className="text-blue-700 underline flex items-center gap-1"
                       >
-                        <Download className="w-3.5 h-3.5" /> Download
+                        <Download className="w-3.5 h-3.5" /> Download{' '}
+                        {outputAudioUrl.startsWith('data:audio/wav') ? 'WAV' : 'MP3'}
                       </a>
-                      <button
-                        type="button"
-                        onClick={handleExecuteAI}
-                        disabled={isProcessing}
-                        className="px-2.5 py-1 rounded-lg bg-white border border-purple-200 hover:bg-purple-100 text-purple-800 text-xs font-bold flex items-center gap-1"
-                      >
-                        <RefreshCw className="w-3.5 h-3.5" /> Regenerate
-                      </button>
                       <button
                         onClick={() => {
                           store.setStudioHandoff({

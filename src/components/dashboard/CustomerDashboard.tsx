@@ -299,15 +299,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
     if (item.previewUrl && (item.previewUrl.startsWith('data:') || item.previewUrl.startsWith('http'))) {
       const a = document.createElement('a');
       a.href = item.previewUrl;
-      const ext =
-        item.projectType === 'audio'
-          ? item.previewUrl.startsWith('data:audio/mpeg') ||
-            item.previewUrl.startsWith('data:audio/mp3')
-            ? 'mp3'
-            : 'wav'
-          : item.projectType === 'video'
-          ? 'mp4'
-          : 'png';
+      const ext = item.projectType === 'audio' ? 'wav' : item.projectType === 'video' ? 'mp4' : 'png';
       a.download = `${item.projectName.replace(/[^a-zA-Z0-9_-]/g, '_')}.${ext}`;
       a.click();
       showToast('Download started.');
@@ -1728,10 +1720,6 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                                 {item.usedCredits} Credits
                               </span>
                             </div>
-
-                            {item.projectType === 'audio' && item.previewUrl && item.status === 'completed' && (
-                              <audio controls src={item.previewUrl} className="w-full max-w-md h-8 mt-1" />
-                            )}
 
                             {item.outputText && (
                               <p className="text-xs text-slate-600 line-clamp-1 bg-slate-50 px-2.5 py-1 rounded-lg border border-slate-100">
