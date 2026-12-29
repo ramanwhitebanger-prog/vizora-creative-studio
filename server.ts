@@ -21,17 +21,6 @@ import {
   pollVideoGenerationJob,
   transcribeOrCaptionAudio,
 } from './src/server/geminiService.ts';
-import {
-  findFreeTtsVoice,
-  FREE_TTS_LANGUAGES,
-  FREE_TTS_STYLES,
-  FREE_TTS_VOICES,
-  normalizeFreeTtsLanguage,
-} from './src/lib/freeTtsCatalog.ts';
-import {
-  getFreeTtsEngineStatus,
-  synthesizeFreeTts,
-} from './src/server/freeTtsEngine.ts';
 
 dotenv.config();
 
@@ -266,8 +255,8 @@ const DEFAULT_TOOLS: ServerToolConfig[] = [
   { toolId: 'ai_silence_removal', toolName: 'AI Silence Removal', category: 'video', enabled: true, creditCost: 1, providerId: 'gemini_text', description: 'Detect dead air and generate jump-cut trim schedules.' },
   { toolId: 'ai_reels_creator', toolName: 'AI Reels & Shorts Creator', category: 'video', enabled: true, creditCost: 2, providerId: 'gemini_text', description: 'Turn ideas into beat-synced vertical video blueprints.' },
   { toolId: 'ai_video_summary', toolName: 'AI Video Summarization', category: 'video', enabled: true, creditCost: 1, providerId: 'gemini_text', description: 'Chapter markers, highlights, and retention notes.' },
-  { toolId: 'ai_voice_gen', toolName: 'AI Text-to-Speech (Free Open-Source)', category: 'audio', enabled: true, creditCost: 0, providerId: 'kokoro_local', description: 'Free self-hosted Kokoro-82M MP3 voiceovers (10M/10F voices) in Hindi, English & Hinglish.' },
-  { toolId: 'ai_dialogue_gen', toolName: 'AI Multi-Speaker Dialogue (Free Open-Source)', category: 'audio', enabled: true, creditCost: 0, providerId: 'kokoro_local', description: 'Free two-speaker conversational MP3 audio powered by open-source Kokoro-82M.' },
+  { toolId: 'ai_voice_gen', toolName: 'AI Text-to-Speech (Gemini Neural)', category: 'audio', enabled: true, creditCost: 2, providerId: 'gemini_tts', description: 'Natural Male/Female studio voiceovers across Hindi, English & Hinglish.' },
+  { toolId: 'ai_dialogue_gen', toolName: 'AI Multi-Speaker Dialogue (Gemini)', category: 'audio', enabled: true, creditCost: 3, providerId: 'gemini_tts', description: 'Synthesize multi-character podcast and commercial dialogues.' },
   { toolId: 'ai_music_gen', toolName: 'AI Music & BGM Generator (Lyria)', category: 'audio', enabled: true, creditCost: 4, providerId: 'lyria_music', description: 'Generate custom 30s commercial & background music tracks.' },
   { toolId: 'ai_transcribe', toolName: 'Speech-to-Text Transcription', category: 'audio', enabled: true, creditCost: 2, providerId: 'gemini_asr', description: 'Transcribe uploaded audio/video tracks into timestamped text.' },
   { toolId: 'ai_audio_cleanup', toolName: 'AI Voice Enhancement & Noise Removal', category: 'audio', enabled: true, creditCost: 1, providerId: 'audio_enhance_engine', description: 'Spectral voice clarity boost and background hum removal.' },
@@ -284,8 +273,7 @@ const DEFAULT_PROVIDERS: ServerProviderConfig[] = [
   { providerId: 'gemini_text', displayName: 'Gemini Text & Script Engine', capability: 'text', modelName: 'gemini-4-hydrogen', enabled: true, status: 'configuration_required', endpointNote: 'Server-side via GEMINI_API_KEY' },
   { providerId: 'gemini_image', displayName: 'AI Image Generation & Editing API', capability: 'image', modelName: 'gemini-3.1-flash-lite-image', enabled: true, status: 'configuration_required', endpointNote: 'Requires billing-enabled GEMINI_API_KEY' },
   { providerId: 'gemini_video', displayName: 'AI Video Generation Engine (Omni Flash)', capability: 'video', modelName: 'gemini-omni-1.2-flash', enabled: true, status: 'configuration_required', endpointNote: 'Requires billing-enabled GEMINI_API_KEY' },
-  { providerId: 'kokoro_local', displayName: 'Kokoro-82M Open-Source TTS (Self-Hosted)', capability: 'speech', modelName: 'kokoro-int8-multi-lang-v1_0 (Apache-2.0)', enabled: true, status: 'connected', endpointNote: '100% free local CPU synthesis + MP3 mastering (zero API keys)' },
-  { providerId: 'gemini_tts', displayName: 'Gemini Speech & Dialogue API (Optional Legacy)', capability: 'speech', modelName: 'gemini-3.8-flash-lite-tts / gemini-3.8-flash-tts', enabled: true, status: 'configuration_required', endpointNote: 'Not used by default TTS (quota-limited)' },
+  { providerId: 'gemini_tts', displayName: 'Gemini Speech & Dialogue API (TTS)', capability: 'speech', modelName: 'gemini-3.8-flash-lite-tts / gemini-3.8-flash-tts', enabled: true, status: 'configuration_required', endpointNote: 'Server-side WAV synthesis' },
   { providerId: 'gemini_asr', displayName: 'Subtitle / Speech Recognition API', capability: 'asr', modelName: 'gemini-3.5-transcribe', enabled: true, status: 'configuration_required', endpointNote: 'Hindi, English & Hinglish ASR' },
   { providerId: 'lyria_music', displayName: 'Lyria AI Music Generation API', capability: 'music', modelName: 'lyria-3-clip-preview', enabled: true, status: 'configuration_required', endpointNote: 'Requires billing-enabled GEMINI_API_KEY' },
   { providerId: 'bg_removal_engine', displayName: 'Background Removal Engine', capability: 'bg_removal', modelName: 'Client Canvas Chroma + Gemini Masking', enabled: true, status: 'connected', endpointNote: 'Interactive browser + server hybrid' },
@@ -718,51 +706,8 @@ function recordProviderUsage(entry: {
   return log;
 }
 
-// Refresh initial provider configuration state at boot (lazy model load — never blocks port 3000)
-serverState.aiTools = serverState.aiTools.map((t) => {
-  if (t.toolId === 'ai_voice_gen') {
-    return {
-      ...t,
-      toolName: 'AI Text-to-Speech (Free Open-Source)',
-      creditCost: 0,
-      providerId: 'kokoro_local',
-      enabled: true,
-      description: 'Free self-hosted Kokoro-82M MP3 voiceovers (10M/10F voices) in Hindi, English & Hinglish.',
-    };
-  }
-  if (t.toolId === 'ai_dialogue_gen') {
-    return {
-      ...t,
-      toolName: 'AI Multi-Speaker Dialogue (Free Open-Source)',
-      creditCost: 0,
-      providerId: 'kokoro_local',
-      enabled: true,
-      description: 'Free two-speaker conversational MP3 audio powered by open-source Kokoro-82M.',
-    };
-  }
-  return t;
-});
-
-if (!serverState.aiProviders.some((p) => p.providerId === 'kokoro_local')) {
-  serverState.aiProviders.unshift({
-    providerId: 'kokoro_local',
-    displayName: 'Kokoro-82M Open-Source TTS (Self-Hosted)',
-    capability: 'speech',
-    modelName: 'kokoro-int8-multi-lang-v1_0 (Apache-2.0)',
-    enabled: true,
-    status: 'connected',
-    endpointNote: '100% free local CPU synthesis + MP3 mastering (zero API keys)',
-  });
-}
-
+// Refresh initial provider configuration state at boot
 serverState.aiProviders = serverState.aiProviders.map((p) => {
-  if (p.providerId === 'kokoro_local') {
-    return {
-      ...p,
-      status: 'connected',
-      lastError: undefined,
-    };
-  }
   if (p.providerId === 'gemini_text' || p.providerId === 'gemini_tts' || p.providerId === 'gemini_asr') {
     return {
       ...p,
@@ -1832,115 +1777,17 @@ app.post('/api/ai/content', async (req, res) => {
 });
 
 // ==========================================
-// 100% Free Open-Source Self-Hosted TTS (Sherpa-ONNX + Kokoro-82M INT8, Apache-2.0)
-// Zero paid APIs, zero Gemini quota dependency, 0 credits deducted, real MP3 output
+// AI Text-to-Speech & Multi-Speaker Dialogue Endpoint (v1beta Interactions)
 // ==========================================
-const freeTtsThrottle = new Map<string, number[]>();
-function checkFreeTtsRateLimit(req: Request, maxPerMin = 15): boolean {
-  const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'local')
-    .split(',')[0]
-    .trim();
-  const now = Date.now();
-  const recent = (freeTtsThrottle.get(ip) || []).filter((t) => now - t < 60_000);
-  if (recent.length >= maxPerMin) return false;
-  recent.push(now);
-  freeTtsThrottle.set(ip, recent);
-  return true;
-}
-
-app.get('/api/tts/catalog', (_req, res) => {
-  const engine = getFreeTtsEngineStatus();
-  return res.json({
-    success: true,
-    voices: FREE_TTS_VOICES,
-    languages: FREE_TTS_LANGUAGES,
-    styles: FREE_TTS_STYLES,
-    counts: {
-      female: FREE_TTS_VOICES.filter((v) => v.gender === 'female').length,
-      male: FREE_TTS_VOICES.filter((v) => v.gender === 'male').length,
-      total: FREE_TTS_VOICES.length,
-    },
-    creditsCost: 0,
-    engine,
-  });
-});
-
-app.post('/api/tts/preview', async (req, res) => {
-  if (!checkFreeTtsRateLimit(req, 15)) {
-    return res.status(429).json({
-      success: false,
-      error: 'Too many preview requests. Please wait a minute and try again.',
-    });
-  }
-  const { voiceId, voice, style = 'natural', language = 'English' } = req.body || {};
-  const selectedVoice = findFreeTtsVoice(voiceId || voice);
-  if (!selectedVoice) {
-    return res.status(400).json({
-      success: false,
-      error: 'Selected voice is not in the free voice catalog.',
-    });
-  }
-  const cleanLang = normalizeFreeTtsLanguage(language);
-  const sampleText =
-    cleanLang === 'Hindi'
-      ? `नमस्ते! मैं ${selectedVoice.displayName.split(' ')[0]} हूँ। विज़ोरा स्टूडियो में आपका स्वागत है।`
-      : cleanLang === 'Hinglish'
-      ? `Namaste dosto! Main ${selectedVoice.displayName.split(' ')[0]} hoon. Vizora Studio mein aapka swagat hai.`
-      : selectedVoice.sampleText;
-
-  try {
-    const result = await synthesizeFreeTts({
-      text: sampleText,
-      voiceId: selectedVoice.id,
-      style: String(style || 'natural'),
-      language: cleanLang,
-      mode: 'single',
-    });
-    updateProviderStatus(result.providerId === 'kokoro_local' ? 'kokoro_local' : result.providerId, 'connected');
-    return res.json({
-      success: true,
-      audioDataUrl: result.audioDataUrl,
-      mimeType: result.mimeType,
-      format: result.format,
-      providerId: result.providerId,
-      providerName: result.providerName,
-      license: result.license,
-      fallbackUsed: result.fallbackUsed,
-      durationSec: result.durationSec,
-      voiceId: result.voiceId,
-      voiceName: result.voiceName,
-      creditsDeducted: false,
-      creditsUsed: 0,
-    });
-  } catch (err: any) {
-    return res.status(503).json({
-      success: false,
-      status: 'engine_unavailable',
-      creditsDeducted: false,
-      error: String(err?.message || 'Free TTS engine is temporarily unavailable.'),
-    });
-  }
-});
-
 app.post('/api/ai/tts', async (req, res) => {
-  if (!checkFreeTtsRateLimit(req, 15)) {
-    return res.status(429).json({
-      success: false,
-      status: 'rate_limited',
-      creditsDeducted: false,
-      error: 'Too many voice generation requests. Please wait a minute and try again.',
-    });
-  }
-
   const {
     text,
-    voice = 'af_heart',
-    voiceId,
-    style = 'natural',
+    voice = 'Kore',
+    style = 'Friendly, studio-grade narrator',
     language = 'English',
     mode,
     toolId = 'ai_voice_gen',
-    toolName = 'AI Text-to-Speech (Free Open-Source)',
+    toolName = 'AI Voice Generator (TTS)',
     userId = 'usr_guest',
     userEmail,
     userName,
@@ -1948,33 +1795,15 @@ app.post('/api/ai/tts', async (req, res) => {
   } = req.body || {};
 
   if (typeof text !== 'string' || !text.trim()) {
-    return res.status(400).json({
-      success: false,
-      creditsDeducted: false,
-      error: 'Script text is required for TTS.',
-    });
+    return res.status(400).json({ success: false, error: 'Script text is required for TTS.' });
   }
   const cleanText = text.trim();
-  if (cleanText.length > 3_000) {
+  if (cleanText.length > 10_000) {
     return res.status(400).json({
       success: false,
-      creditsDeducted: false,
-      error: 'TTS script exceeds maximum allowed length (3,000 characters per request on free CPU server).',
+      error: 'TTS script exceeds maximum allowed length (10,000 characters).',
     });
   }
-
-  const selectedVoice = findFreeTtsVoice(voiceId || voice);
-  if (!selectedVoice) {
-    return res.status(400).json({
-      success: false,
-      creditsDeducted: false,
-      error: `Voice "${String(voiceId || voice)}" is not in the free 20-voice catalog.`,
-    });
-  }
-
-  const cleanLang = normalizeFreeTtsLanguage(language);
-  const resolvedMode: 'single' | 'dialogue' =
-    mode === 'dialogue' || toolId === 'ai_dialogue_gen' ? 'dialogue' : 'single';
 
   const actor = await resolveExecutionActor(req, { userId, userEmail, userName });
   const idemKey = requestId ? `tts:${actor.userId}:${requestId}` : '';
@@ -1982,112 +1811,154 @@ app.post('/api/ai/tts', async (req, res) => {
     const cached = processedIdempotencyResults.get(idemKey);
     if (cached) return res.status(cached.statusCode).json(cached.payload);
     if (inFlightRequests.has(idemKey)) {
-      return res.status(409).json({
-        success: false,
-        creditsDeducted: false,
-        error: 'Request with this ID is already in progress.',
-      });
+      return res.status(409).json({ success: false, error: 'Request with this ID is already in progress.' });
     }
     inFlightRequests.add(idemKey);
   }
 
   try {
-    // 100% Free open-source TTS — NEVER deducts user credits (on success or failure)
-    const speech = await synthesizeFreeTts({
-      text: cleanText,
-      voiceId: selectedVoice.id,
-      style: String(style || 'natural'),
-      language: cleanLang,
-      mode: resolvedMode,
-    });
+    const reservation = await reserveActorCredits(actor, toolId, toolName, requestId);
+    if (!reservation.ok) {
+      return res.status(reservation.status).json({
+        success: false,
+        error: reservation.error,
+        creditsBalance: reservation.balanceAfter,
+      });
+    }
 
-    updateProviderStatus('kokoro_local', 'connected');
-    recordProviderUsage({
-      userId: actor.userId,
-      providerId: speech.providerId,
-      endpoint: '/api/ai/tts',
-      unitsUsed: cleanText.length,
-      unitType: 'chars',
-      estimatedCostUSD: 0,
-      vizoraCreditsCharged: 0,
-      status: 'success',
-    });
+    if (!getGeminiClients()) {
+      const refundedBal = await refundActorCredits(
+        actor,
+        reservation.cost,
+        toolName,
+        'GEMINI_API_KEY missing',
+        requestId
+      );
+      updateProviderStatus('gemini_tts', 'configuration_required', 'GEMINI_API_KEY is missing.');
+      recordProviderUsage({
+        userId: actor.userId,
+        providerId: 'gemini_tts',
+        endpoint: '/api/ai/tts',
+        unitsUsed: 0,
+        unitType: 'chars',
+        estimatedCostUSD: 0,
+        vizoraCreditsCharged: 0,
+        status: 'refunded',
+        errorMessage: 'GEMINI_API_KEY missing',
+      });
+      const historyItem = recordGenerationHistory({
+        userId: actor.userId,
+        projectName: `Voiceover: ${cleanText.slice(0, 36)}`,
+        projectType: 'audio',
+        toolId,
+        toolName,
+        prompt: cleanText,
+        status: 'refunded',
+        errorMessage: 'GEMINI_API_KEY is not configured.',
+        usedCredits: 0,
+      });
+      return res.status(503).json({
+        success: false,
+        status: 'configuration_required',
+        refunded: reservation.cost > 0,
+        creditsBalance: refundedBal,
+        historyItem,
+        error: 'Speech API is not configured (GEMINI_API_KEY missing). Credits automatically refunded.',
+      });
+    }
 
-    const historyItem = recordGenerationHistory({
-      userId: actor.userId,
-      projectName:
-        resolvedMode === 'dialogue'
-          ? `Dialogue (${selectedVoice.displayName}): ${cleanText.slice(0, 24)}`
-          : `Voiceover (${selectedVoice.displayName}): ${cleanText.slice(0, 24)}`,
-      projectType: 'audio',
-      toolId,
-      toolName,
-      prompt: cleanText,
-      previewUrl: speech.audioDataUrl,
-      outputText: `Generated ${cleanLang} ${speech.format.toUpperCase()} (${speech.durationSec}s) via ${speech.providerName} (${speech.license}) using ${selectedVoice.displayName}.`,
-      status: 'completed',
-      usedCredits: 0,
-    });
+    try {
+      const resolvedMode: 'single' | 'dialogue' =
+        mode === 'dialogue' || toolId === 'ai_dialogue_gen' ? 'dialogue' : 'single';
 
-    const payload = {
-      success: true,
-      audioDataUrl: speech.audioDataUrl,
-      mimeType: speech.mimeType,
-      format: speech.format,
-      providerId: speech.providerId,
-      providerName: speech.providerName,
-      model: speech.model,
-      license: speech.license,
-      fallbackUsed: speech.fallbackUsed,
-      fallbackReason: speech.fallbackReason,
-      durationSec: speech.durationSec,
-      voiceId: speech.voiceId,
-      voiceName: speech.voiceName,
-      language: speech.language,
-      bypassedCredits: true,
-      creditsDeducted: false,
-      creditsUsed: 0,
-      creditsBalance: actor.serverUser.aiCreditsBalance,
-      historyItem,
-    };
-    cacheIdempotencyResult(idemKey, 200, payload);
-    return res.json(payload);
-  } catch (err: any) {
-    console.error('Free TTS error:', err);
-    const errMsg = String(err?.message || 'Free open-source TTS engine is currently unavailable.');
-    updateProviderStatus('kokoro_local', 'api_error', errMsg);
-    recordProviderUsage({
-      userId: actor.userId,
-      providerId: 'kokoro_local',
-      endpoint: '/api/ai/tts',
-      unitsUsed: 0,
-      unitType: 'chars',
-      estimatedCostUSD: 0,
-      vizoraCreditsCharged: 0,
-      status: 'error',
-      errorMessage: errMsg,
-    });
-    const historyItem = recordGenerationHistory({
-      userId: actor.userId,
-      projectName: `Voiceover (${selectedVoice.displayName}): ${cleanText.slice(0, 24)}`,
-      projectType: 'audio',
-      toolId,
-      toolName,
-      prompt: cleanText,
-      status: 'failed',
-      errorMessage: errMsg,
-      usedCredits: 0,
-    });
+      const speech = await generateSpeechAudio({
+        text: cleanText,
+        voice,
+        style,
+        language,
+        mode: resolvedMode,
+      });
 
-    return res.status(503).json({
-      success: false,
-      status: 'engine_unavailable',
-      creditsDeducted: false,
-      refunded: false,
-      creditsBalance: actor.serverUser.aiCreditsBalance,
-      historyItem,
-      error: `${errMsg} (0 credits deducted.)`,
-    });
+      updateProviderStatus('gemini_tts', 'connected');
+      recordProviderUsage({
+        userId: actor.userId,
+        providerId: 'gemini_tts',
+        endpoint: '/api/ai/tts',
+        unitsUsed: cleanText.length,
+        unitType: 'chars',
+        estimatedCostUSD: Number(((cleanText.length / 1000) * 0.002).toFixed(4)),
+        vizoraCreditsCharged: reservation.cost,
+        status: 'success',
+      });
+
+      const historyItem = recordGenerationHistory({
+        userId: actor.userId,
+        projectName:
+          resolvedMode === 'dialogue'
+            ? `Dialogue: ${cleanText.slice(0, 32)}`
+            : `Voiceover (${voice}): ${cleanText.slice(0, 32)}`,
+        projectType: 'audio',
+        toolId,
+        toolName,
+        prompt: cleanText,
+        previewUrl: speech.audioDataUrl,
+        outputText:
+          resolvedMode === 'dialogue'
+            ? `Generated ${language} multi-speaker dialogue (${speech.model}).`
+            : `Generated ${language} voiceover using ${voice} (${style}).`,
+        status: 'completed',
+        usedCredits: reservation.cost,
+      });
+
+      const payload = {
+        success: true,
+        audioDataUrl: speech.audioDataUrl,
+        mimeType: speech.mimeType,
+        model: speech.model,
+        bypassedCredits: reservation.bypassed,
+        creditsUsed: reservation.cost,
+        creditsBalance: actor.serverUser.aiCreditsBalance,
+        historyItem,
+      };
+      cacheIdempotencyResult(idemKey, 200, payload);
+      return res.json(payload);
+    } catch (err: any) {
+      console.error('Gemini TTS error:', err);
+      const errMsg = formatGeminiError(err, 'Speech synthesis failed.');
+      const refundedBal = await refundActorCredits(actor, reservation.cost, toolName, errMsg, requestId);
+      updateProviderStatus('gemini_tts', 'api_error', errMsg);
+      recordProviderUsage({
+        userId: actor.userId,
+        providerId: 'gemini_tts',
+        endpoint: '/api/ai/tts',
+        unitsUsed: 0,
+        unitType: 'chars',
+        estimatedCostUSD: 0,
+        vizoraCreditsCharged: 0,
+        status: 'refunded',
+        errorMessage: errMsg,
+      });
+      const historyItem = recordGenerationHistory({
+        userId: actor.userId,
+        projectName: `Voiceover: ${cleanText.slice(0, 36)}`,
+        projectType: 'audio',
+        toolId,
+        toolName,
+        prompt: cleanText,
+        status: 'refunded',
+        errorMessage: errMsg,
+        usedCredits: 0,
+      });
+
+      return res.status(502).json({
+        success: false,
+        status: 'api_error',
+        refunded: reservation.cost > 0,
+        creditsBalance: refundedBal,
+        historyItem,
+        error: `${errMsg}${reservation.cost > 0 ? ` (${reservation.cost} credits automatically refunded.)` : ''}`,
+      });
+    }
   } finally {
     if (idemKey) inFlightRequests.delete(idemKey);
   }
@@ -4135,16 +4006,6 @@ app.post('/api/admin/providers/test', requireAdmin, requireRole('super_admin', '
         updateProviderStatus(prov.providerId, 'connected');
       } catch (err: any) {
         updateProviderStatus(prov.providerId, 'api_error', formatGeminiError(err, 'Text API test failed.'));
-      }
-      continue;
-    }
-
-    if (prov.providerId === 'kokoro_local') {
-      try {
-        await synthesizeFreeTts({ text: 'OK.', voiceId: 'af_heart', language: 'English', mode: 'single' });
-        updateProviderStatus(prov.providerId, 'connected');
-      } catch (err: any) {
-        updateProviderStatus(prov.providerId, 'api_error', String(err?.message || 'Local Kokoro TTS test failed.'));
       }
       continue;
     }
